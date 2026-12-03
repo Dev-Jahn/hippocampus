@@ -11,8 +11,8 @@ confirmation. With no `.hippo/`, answer in one line — "hippo is not initialize
 
 ## Calling the tools
 
-In Claude Code `hippo` is on PATH. **In Codex it is not** — resolve `../../bin/hippo` relative
-to this SKILL.md into an absolute path and call that. The transcript compressor is
+In Claude Code and Antigravity `hippo` is on PATH. **In Codex it is not** — resolve
+`../../bin/hippo` relative to this SKILL.md into an absolute path and call that. The transcript compressor is
 `../../scripts/digest_lite.py` (same resolution; stdlib-only):
 `python3 <plugin>/scripts/digest_lite.py <transcript.jsonl> [--since-line N]`.
 Transcripts live under `~/.claude/projects/<project cwd with "/" replaced by "-">/` (Claude

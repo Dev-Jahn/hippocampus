@@ -1,6 +1,6 @@
 ---
 name: dispatch
-description: Operating contract for delegation lanes — hand several tasks to external executors (codex exec), subagents and Workflows at once while main collects, verifies and merges. Use when the user says "launch in parallel", "split it up", "run a batch", or "start everything you can". Worth reading for a single delegation too, when the call pattern or worktree isolation matters.
+description: Operating contract for delegation lanes — hand several tasks to external executors (codex exec, agy), subagents and Workflows at once while main collects, verifies and merges. Use when the user says "launch in parallel", "split it up", "run a batch", or "start everything you can". Worth reading for a single delegation too, when the call pattern or worktree isolation matters.
 ---
 
 # hippo: dispatch — delegation lanes
@@ -12,7 +12,7 @@ Every rule here comes from a dogfooding audit or a measurement. The flags are in
 1. `hippo prior` — which exec measured better for this kind. Advice, not routing: main decides.
 2. `hippo task` — a task with a `waiting on:` line belongs in a later batch.
 3. Directives addressed to executors reach every lane through its capsule — **never copy them
-   into briefs**. **Grep COMMON against each brief for conflicting clauses** (two contradictory
+   into briefs** (an agy lane has one only where the hippo plugin is installed in agy: §2a). **Grep COMMON against each brief for conflicting clauses** (two contradictory
    GPU clauses once produced a fail-closed NO-GO).
 4. Asset preflight: the files, models and data a brief names actually exist.
 
@@ -55,7 +55,7 @@ hippo dispatch --kind impl --scope "pass2 tensorize" --task feat/x \
   spike docs infra chore` (one ledger carried 26 tags over 108 dispatches, 19 used once). The
   subject goes in `--scope`.
 - **Routing**: `exec = executor/model/effort`; the executor is the agent that did the work
-  (`codex claude fork subagent workflow`), never how it was launched. Codex ladder, top down:
+  (`codex agy claude fork subagent workflow`), never how it was launched. Codex ladder, top down:
   `gpt-6.2-astra` > `gpt-6.2-sol` > `gpt-6-luna`; slugs come from
   `~/.codex/models_cache.json`, never guessed. `ultra` is a multi-agent mode — an orchestrator
   lane's tier. An atomized fragment goes cheap; fragmentation exists so the tier can drop.
@@ -104,6 +104,49 @@ hippo dispatch --kind impl --scope "pass2 tensorize" --task feat/x \
   error the wrapper resumes by itself, up to 3 times, after 1, 2 and 4 minutes — the stream
   says so as it waits, and `--watch` lists the `attempts:`.
 
+## 2a. An agy lane
+
+`--executor agy` runs the lane on Google's Antigravity CLI instead of codex — when a directive
+or `hippo prior` sends the work to a model agy serves (measured on agy 1.5.22):
+
+```bash
+hippo dispatch --executor agy --kind impl --scope "pass2 tensorize" --task feat/x -- \
+  -C .claude/worktrees/pass2 --model gemini-4-hydrogen --effort low \
+  --dangerously-skip-permissions -p "$(cat .hippo/briefs/COMMON.md .hippo/briefs/pass2.md)"
+```
+
+Same life-cycle as §2 — lane agent, record, `--watch`, kill, triage, `resume:` line, khala
+name — with these differences:
+
+- **Its arguments are agy's own**, after `--`: the prompt in `-p` (any brief is safe, one
+  opening with `---` too), the model as `--model <slug>` with `--effort low|medium|high|xhigh|max`
+  or the effort in the slug (`gemini-4-hydrogen-low`); slugs come from `agy models`, never
+  guessed. `-C <dir>` must come first: agy has no such flag, so the wrapper makes it the lane's
+  working directory. `--output-format`, `--input-format` and `-i` are refused — the wrapper
+  reads agy's event stream. `--fast` is codex's.
+- **Nothing confines it.** agy's `--sandbox` did not stop a write outside the working directory
+  or a network call (measured): the worktree is the only isolation, as for a codex lane under
+  the bypass flag. Every measured lane ran with `--dangerously-skip-permissions`; what an
+  unattended agy does at a permission request without it is unmeasured.
+- **A capsule only where the hippo plugin is installed in agy** (`agy plugin list` names
+  `hippo`; install: `agy plugin install https://github.com/Dev-Jahn/hippocampus`). There the
+  lane starts with the same capsule as a codex lane — executor directives, report line,
+  re-delegation clause — once per conversation: a resumed one is not injected again, and agy
+  has no injection after a compaction. Without the plugin the lane still gets
+  `HIPPO_DISPATCH`/`HIPPO_DEPTH`/`HIPPO_DIR` and `hippo` on its PATH and nothing is injected:
+  **then the brief carries what the lane must obey** — the one case where executor-audience
+  directives are copied into a brief.
+- **The report is the final message**, extracted from agy's last event into `<id>.out` and
+  stdout; a run that ends in an error has no report, and the error is on the stream.
+  `<id>.log` is agy's raw event stream (JSON lines).
+- **One attempt**: no automatic resume at model capacity (no such failure has been observed on
+  agy). The `resume:` line works as in §2 and continues the same conversation; a resume you
+  type is `hippo dispatch --executor agy -- -C <dir> --conversation <id> -p "…"` and takes
+  kind, scope, task, depth, model and effort from the lane record (never `-c`/`--continue`
+  when lanes run in parallel).
+- Usage is priced when the model's base slug has a row in `prices.yaml`; the plan (§2b)
+  suggests no agy model.
+
 ## 2b. Batch
 
 For many lanes, hand the fan-out to the wrapper instead of looping launches through your turns
@@ -141,6 +184,9 @@ entries:
   no `model` launches on the suggestion when `TYPESAFE_API_KEY` is set; without it, `model` is
   required. The manifest is per-batch data, never standing config.
 - Editing entries get worktrees main made first: `-C` in `args`, or `cwd: .claude/worktrees/<id>`.
+- **An agy entry** sets `executor: agy` with `model` and `effort` (both required — the plan
+  suggests none), agy's own flags in `args` (`["--dangerously-skip-permissions"]`) and its
+  directory in `cwd`, never `-C`; §2a's differences apply to it.
 - **One batch per stage; main stays between stages.** Do not encode a DAG into one manifest.
 - **Mass-identical failures are one defect**: 130 identical check failures were one missing
   `pytest.ini`, paid as 130 repair lanes. Diagnose the cluster, repair it with one brief.
