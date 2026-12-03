@@ -113,7 +113,7 @@ EXEC_PLACEHOLDERS = {"executor", "vehicle", "model", "effort"}
 # on what main writes: a vocabulary holds where the writer *has* the value and fails where it has
 # to infer one. Measured on a consuming project — the wrapper, which reads its own argv, produced
 # 0 malformed exec in 110 dispatches; the scribe, reading a transcript, produced 12 in 45.
-EXECUTORS = {"codex", "claude", "fork", "subagent", "workflow"}
+EXECUTORS = {"codex", "agy", "claude", "fork", "subagent", "workflow"}
 EFFORTS = {"low", "medium", "high", "xhigh", "max", "ultra", "inherit"}
 ENUMS = {
     # dropped: closed with no verdict on the work — a later delegation replaced it, or it is too
@@ -2016,8 +2016,8 @@ def validate_scribe_event(e):
     # validate_event has already guaranteed the three-slot shape by the time this runs.
     parts = str(e.get("exec", "")).split("/")
     executor, effort = parts[0], parts[-1]
-    if executor == "codex":
-        return ("ev=dispatch: the scribe does not record codex launches — `hippo dispatch` "
+    if executor in LANE_EXECUTORS:  # codex, agy: the wrapper's own launches
+        return (f"ev=dispatch: the scribe does not record {executor} launches — `hippo dispatch` "
                 "records those when it runs them. If it did not run, the gap is the record.")
     if executor not in EXECUTORS:
         return (f"ev=dispatch: executor must be one of {'|'.join(sorted(EXECUTORS))}: "
@@ -2922,8 +2922,12 @@ def save_cursors(hp, cursors):
 
 DISPATCH_USAGE = (
     "usage: hippo dispatch --kind <kind> --scope <scope> [--task <task-id>] [--depth N] "
-    "[--fast] [--] <codex exec args...>\n"
+    "[--fast] [--executor codex|agy] [--] <codex exec args...>\n"
     "       everything after -- goes to codex exec verbatim, even if it looks like a wrapper flag\n"
+    "       --executor agy: the lane runs on the Antigravity CLI instead of codex (the default);\n"
+    "       the rest is then agy's own arguments — the prompt in -p, a leading `-C <dir>` for\n"
+    "       the working directory (agy has no such flag), no output format of its own: the\n"
+    "       wrapper reads agy's stream-json events and prints the final message as the report\n"
     "       a resume (`-- … resume <session> …`) may omit --kind, --scope, --task and --depth:\n"
     "       each is taken from the newest lane record of that session\n"
     "       --depth 0 (default): the lane is told not to re-delegate; --depth 1: it may spawn\n"
@@ -2942,8 +2946,9 @@ def split_dispatch_argv(argv):
 
     Why not argparse: the remaining arguments are codex's grammar (-m, -c k=v, -C dir …) and
     this parser has no business interpreting them. After `--`, even wrapper-shaped flags pass.
-    A missing --kind or --scope is resumed_labels' to fill or refuse; an absent --depth is None."""
-    fields = {"kind": "", "scope": "", "task": "", "depth": ""}
+    A missing --kind or --scope is resumed_labels' to fill or refuse; an absent --depth is None.
+    `--executor` names whose grammar the rest is (LANE_EXECUTORS; codex when absent)."""
+    fields = {"kind": "", "scope": "", "task": "", "depth": "", "executor": ""}
     fast = False
     rest = []
     i, n = 0, len(argv)
@@ -2976,7 +2981,11 @@ def split_dispatch_argv(argv):
             die(f"dispatch: --depth must be an integer: {fields['depth']!r}\n{DISPATCH_USAGE}", 2)
     else:
         fields["depth"] = None
-    return fields["kind"], fields["scope"], fields["task"], fields["depth"], fast, rest
+    ex = LANE_EXECUTORS.get(fields["executor"] or "codex")
+    if ex is None:
+        die(f"dispatch: --executor must be {'|'.join(LANE_EXECUTORS)}: {fields['executor']!r}\n"
+            f"{DISPATCH_USAGE}", 2)
+    return fields["kind"], fields["scope"], fields["task"], fields["depth"], fast, rest, ex
 
 
 def exec_label(rest):
@@ -3351,6 +3360,7 @@ class Lane:
         self.rec.update(khala_fields(khala))  # its khala address, as its claim wrote it
         self.session_id = self.model = ""
         self.footer_total = None
+        self.response = None  # the final message, when the wrapper itself extracts it (AgyLane)
         self.capacity = False  # this attempt's stderr ends on a CAPACITY_SIGNATURES line (feed)
         self.tail = collections.deque(maxlen=400)  # what triage reads of stderr — never more
         self.signal = None
@@ -3410,6 +3420,18 @@ class Lane:
             else:
                 self._header = header  # the message starts on the next non-blank line
         self._prev = s
+
+    def streams(self, child):
+        """The pipes pump_lane reads line by line, into the raw log and through feed."""
+        return (child.stderr,)
+
+    def usage(self):
+        """What the lane cost, as an ev:usage row's fields, or None (collect_usage)."""
+        return collect_usage(self.session_id, self.model, self.footer_total, self.since)
+
+    def excerpt(self):
+        """What triage reads in place of the raw log: the end of it, less codex's noise."""
+        return strip_codex_noise("".join(self.tail))
 
     def _event(self, text):
         self.rec["last"], self.rec["last_at"] = text, now_iso()
@@ -3579,7 +3601,8 @@ def run_lane(lane, run_once, raw, codex_args, deadline=None):
 
 
 def pump_lane(child, lane, raw, deadline=None):
-    """Read codex's stderr to its end — every line into the raw log (bytes, unmodified), every
+    """Read the lane's streams (Lane.streams: codex's stderr; agy's stdout and stderr) to their
+    end — every line into the raw log (bytes, unmodified), every
     line through the lane's parser — while the compact stream keeps its cadence through
     codex's silences: a reader thread feeds a queue and this loop wakes twice a second. Stops
     LANE_DRAIN after codex exits even if a child it left behind still holds stderr open — and
@@ -3589,20 +3612,25 @@ def pump_lane(child, lane, raw, deadline=None):
     Returns whether `deadline` (monotonic) had to kill the lane."""
     lines = queue.Queue()
 
-    def read():
-        for line in iter(child.stderr.readline, b""):
+    def read(pipe):
+        for line in iter(pipe.readline, b""):
             lines.put(line)
         lines.put(None)
 
-    threading.Thread(target=read, daemon=True).start()
-    timed_out, exited_at = False, None
+    streams = lane.streams(child)
+    for pipe in streams:
+        threading.Thread(target=read, args=(pipe,), daemon=True).start()
+    timed_out, exited_at, reading = False, None, len(streams)
     while True:
         try:
             line = lines.get(timeout=0.5)
         except queue.Empty:
             line = b""
         if line is None:
-            return timed_out
+            reading -= 1
+            if not reading:
+                return timed_out
+            line = b""
         if line:
             raw.write(line)
             lane.feed(line.decode("utf-8", errors="replace"))
@@ -3743,7 +3771,7 @@ def resumed_session(args):
                  and (i == 0 or after[i - 1] not in CODEX_VALUE_OPTIONS)), None)
 
 
-def resumed_exec(hp, rest, label):
+def resumed_exec(hp, rest, label, ex):
     """A resume's exec label: the slots its own argv leaves `unset` taken from the lane whose
     session it resumes → (label, a stderr note or None).
 
@@ -3754,13 +3782,13 @@ def resumed_exec(hp, rest, label):
     effort codex resumes on are the session's own, so the resumed lane's are the honest
     label: from the newest record of that session that has the slot (`.hippo/lanes/`, kept a
     week), the model else from its `ev:usage` row (written from codex's banner). Argv still
-    wins — a `-m` on the resume is what codex runs. Nothing found is said, not guessed."""
+    wins — a `-m` on the resume is what codex runs. Nothing found is said, not guessed.
+    The same holds for a resumed agy conversation, read through its executor `ex`."""
     _, model, effort = label.split("/")
-    sid = resumed_session(rest)
+    sid = ex.session(rest)
     if "unset" not in (model, effort) or sid is None or hp is None:
         return label, None
-    recs = sorted((r for p in (hp / "lanes").glob("d*.json") if (r := read_record(p))
-                   and r.get("codex_session") == sid and isinstance(r.get("exec"), str)),
+    recs = sorted((r for r in session_records(hp, ex, sid) if isinstance(r.get("exec"), str)),
                   key=lambda r: r.get("started") or "", reverse=True)
     used = {r.get("id"): r.get("model") for r in read_ledger(hp)
             if r.get("ev") == "usage" and r.get("src") == "wrapper"} if recs else {}
@@ -3776,15 +3804,15 @@ def resumed_exec(hp, rest, label):
     have = {"model": model, "effort": effort}
     taken = {k: found[k] for k in have if have[k] == "unset" and k in found}
     have.update({k: v for k, (v, _) in taken.items()})
-    new = f"codex/{have['model']}/{have['effort']}"
+    new = f"{ex.name}/{have['model']}/{have['effort']}"
     if not taken:
         return label, (f"no lane record of it names a model or effort — recorded as {label}; "
-                       "pass -m and -c model_reasoning_effort=… to label it")
+                       f"{ex.label_hint}")
     froms = ", ".join(sorted({d for _, d in taken.values()}))
     return new, f"exec {new}, taken from lane {froms}"
 
 
-def resumed_labels(hp, rest, kind, scope, task, depth):
+def resumed_labels(hp, rest, kind, scope, task, depth, ex):
     """A resume's kind, scope, task and depth: what its command line leaves out taken from the
     newest lane record of the session it resumes → (kind, scope, task, depth, a stderr note or
     None). The scope gets " (resumed)", as on the wrapper's own `resume:` line.
@@ -3797,9 +3825,8 @@ def resumed_labels(hp, rest, kind, scope, task, depth):
     re-delegation clause the session's capsule re-injects — a depth-1 lane resumed as depth 0
     would be told the opposite of its launch. The command line always wins. Not a resume, or no
     record of the session: a missing --kind/--scope stays the usage error, never a guess."""
-    sid = resumed_session(rest)
-    recs = [r for p in (hp / "lanes").glob("d*.json") if (r := read_record(p))
-            and r.get("codex_session") == sid] if sid and hp is not None else []
+    sid = ex.session(rest)
+    recs = session_records(hp, ex, sid)
     rec = max(recs, key=lambda r: r.get("started") or "") if recs else {}
     taken = {}
     if rec:  # a lane record always holds kind and scope (Lane.__init__)
@@ -3823,11 +3850,12 @@ def resumed_labels(hp, rest, kind, scope, task, depth):
     return kind, scope, task, depth or 0, f"{said}, taken from lane {rec.get('id')}"
 
 
-def khala_resumed(ld, args):
-    """The name of the lane whose codex session `args` resume (`… resume <session> …`), off
+def khala_resumed(ld, args, ex):
+    """The name of the lane whose session `args` resume (codex: `… resume <session> …`), off
     that lane's record — None when they resume none, or no record of it names one."""
-    sid = resumed_session(args)
-    recs = [r for r in khala_records(ld) if sid and r.get("codex_session") == sid]
+    sid = ex.session(args)
+    recs = [r for r in khala_records(ld) if sid and r.get("codex_session") == sid
+            and lane_executor(r) is ex]
     name = max(recs, key=lambda r: r.get("started") or "")["khala"].split("@")[0] if recs else ""
     return name if khala_name_ok(name) else None
 
@@ -3897,7 +3925,7 @@ def khala_exclude(workdir):
     return None
 
 
-def khala_lane(main, base, did, task, args, workdir, ld):
+def khala_lane(main, base, did, task, args, workdir, ld, ex=None):
     """The lane's khala identity (§3.6) — {name, khala, khala_parent, khala_note, why} — or None
     when khala is not on PATH (`main`, from khala_main). The name, the first that applies:
       - the caller's choice: an inherited KHALA_SESSION that is a usable name and not main's
@@ -3908,9 +3936,12 @@ def khala_lane(main, base, did, task, args, workdir, ld):
     Any but a resume's gets `-2`, `-3`, … while main or a lane this checkout's records show
     running holds it: a batch's lanes share one environment, and two running lanes never share
     a name. Chosen under lanes_claim and claimed by the lane's record, written before the lock
-    goes — so lanes starting together, in one batch or in separate processes, never collide."""
+    goes — so lanes starting together, in one batch or in separate processes, never collide.
+    `ex` is the lane's executor (codex when not given): it reads which session `args` resume,
+    and only a codex lane gets `.khala-codex-session`."""
     if main is None:
         return None
+    ex = ex or CodexExec
     address, why = main
     me, _, node = (address or "").partition("@")
     held, notes = base.get("KHALA_SESSION") or "", []
@@ -3921,7 +3952,7 @@ def khala_lane(main, base, did, task, args, workdir, ld):
         notes.append(f"KHALA_SESSION={held} may be main's own name (main's address is "
                      "unknown) — replaced")
     with lanes_claim(ld):
-        name = None if chosen else khala_resumed(ld, args)
+        name = None if chosen else khala_resumed(ld, args, ex)
         if name is None:
             stem = chosen or khala_name(task.split("/", 1)[-1]) or f"lane-{did[1:9]}"
             taken = {me} | {r["khala"].split("@")[0] for r in khala_records(ld)
@@ -3940,7 +3971,7 @@ def khala_lane(main, base, did, task, args, workdir, ld):
             except OSError:
                 pass  # the lane's own record makes the sound (Lane.write)
         # Under the lock too: lanes of one repository append to one info/exclude.
-        for note in khala_session_file(workdir, name):
+        for note in khala_session_file(workdir, name) if ex.session_file else ():
             print(f"dispatch: {note}", file=sys.stderr)
             notes.append(note)
     if why:
@@ -3961,19 +3992,453 @@ def khala_said(kh):
     return f"khala: {kh['khala']} · " + (f"parent {kh['khala_parent']}" if kh.get("khala_parent")
                                          else f"no parent — {kh['why']}")
 
+# --- the agy executor: Google's Antigravity CLI as a lane (DESIGN §3.6) -----------------------
+
+# Measured on agy 1.5.22 (macOS, 2026-12-03); every shape below is from a real run.
+AGY_EFFORTS = ("low", "medium", "high", "xhigh", "max")  # `--effort`, and a model slug's suffix
+# The flags of `agy --help` that take a value: `--flag value` or `--flag=value`. Go's flag
+# package reads `-flag` and `--flag` as one, so names are kept without their dashes.
+AGY_VALUE_FLAGS = frozenset((
+    "add-dir", "agent", "conversation", "r", "resume", "effort", "input-format", "i",
+    "prompt-interactive", "json-schema", "log-file", "mode", "model", "output-format", "p",
+    "print", "prompt", "print-timeout", "project", "settings"))
+AGY_PROMPT = ("p", "print", "prompt")
+AGY_SESSION = ("r", "resume", "conversation")
+AGY_CONTINUE = ("c", "continue")  # the most recent conversation: a resume that names none
+# The wrapper's own: it reads `--output-format stream-json`, and stdin is closed.
+AGY_OWNED = ("output-format", "input-format", "i", "prompt-interactive")
+# How `run_command` reports a command's end, ahead of the output itself.
+AGY_EXIT_RE = re.compile(r"^Command exited with code (-?\d+)", re.M)
+AGY_OUTPUT_MARK = "Command output:\n"
+AGY_EXCERPT_CHARS = 600  # of one tool's output in what triage reads
+
+
+def agy_flags(args):
+    """agy's arguments as [(name, value or None, its tokens)] — or ValueError, on a token that
+    is no flag where one is due: agy lanes take their prompt in `-p`, and a bare word would be
+    read by agy as the end of its flags. A leading `-C <dir>` is the wrapper's (name `C`)."""
+    out, i = [], 0
+    while i < len(args):
+        a = args[i]
+        name, eq, val = a.lstrip("-").partition("=")
+        if not a.startswith("-") or not name or len(a) - len(a.lstrip("-")) > 2:
+            raise ValueError(
+                f"unexpected argument {one_line(a, 60)!r} — an agy lane's arguments are flags "
+                "(the prompt in -p); give a flag this wrapper does not know its value as "
+                "--flag=value")
+        if name == "C" and i:
+            raise ValueError("-C must come first: `-- -C <dir> …` is the wrapper's (agy has no "
+                             "such flag; a batch entry names its directory in `cwd`)")
+        if eq:
+            out.append((name, val, [a]))
+        elif name in AGY_VALUE_FLAGS or name == "C":
+            if i + 1 >= len(args):
+                raise ValueError(f"{a} has no value")
+            out.append((name, args[i + 1], args[i:i + 2]))
+            i += 1
+        else:
+            out.append((name, None, [a]))
+        i += 1
+    return out
+
+
+def agy_value(flags, names):
+    """The value agy would use of the flags `names`: the last one given, or None."""
+    return next((v for n, v, _ in reversed(flags) if n in names), None)
+
+
+def agy_model(slug):
+    """(model, effort) of a model slug: `gemini-4-hydrogen-low` is `gemini-4-hydrogen` at
+    `low` — agy lists its models with the effort in the slug and takes the base slug with
+    `--effort` as well. A suffix that is not one of agy's efforts is part of the name."""
+    base, _, tail = slug.rpartition("-")
+    return (base, tail) if base and tail in AGY_EFFORTS else (slug, "")
+
+
+def agy_problem(rest):
+    """Why these arguments cannot be an agy lane → one line, or None."""
+    try:
+        flags = agy_flags(rest)
+    except ValueError as err:
+        return str(err)
+    for name, _, tokens in flags:
+        if name in AGY_OWNED:
+            return (f"{tokens[0]} is not the caller's on an agy lane — the wrapper runs agy "
+                    "with --output-format stream-json and stdin closed, and reads that stream")
+    prompts = [v for n, v, _ in flags if n in AGY_PROMPT]
+    if len(prompts) != 1 or not prompts[0]:
+        return ("an agy lane takes one prompt, in -p / --print / --prompt — "
+                + (f"{len(prompts)} given" if len(prompts) != 1 else "it is empty"))
+    baked, effort = agy_model(agy_value(flags, ("model",)) or "")[1], agy_value(flags, ("effort",))
+    if baked and effort and baked != effort:  # agy refuses the pair (measured): said before a launch
+        return f"--model …-{baked} conflicts with --effort {effort}"
+    return None
+
+
+def agy_label(rest):
+    """agy/<model>/<effort> from agy's own flags: `--effort`, else the effort in the slug, else
+    `unset` — agy reports no default for either."""
+    flags = agy_flags(rest)
+    model, baked = agy_model(agy_value(flags, ("model",)) or "")
+    effort = agy_value(flags, ("effort",)) or baked
+    return f"agy/{model or 'unset'}/{effort or 'unset'}"
+
+
+def agy_workdir(rest, cwd):
+    """Where the lane works: the leading `-C <dir>`, resolved against `cwd`, else `cwd`."""
+    flags = agy_flags(rest)
+    return Path(cwd) / flags[0][1] if flags and flags[0][0] == "C" else Path(cwd)
+
+
+def agy_resume_args(rest, cwd):
+    """The arguments a resume of this lane's conversation starts from: its own, less the prompt
+    and any conversation it was itself resuming, behind an absolute `-C <dir>`."""
+    drop = (*AGY_PROMPT, *AGY_SESSION, *AGY_CONTINUE, "C")
+    return ["-C", str(agy_workdir(rest, cwd).absolute()),
+            *(t for n, _, tokens in agy_flags(rest) if n not in drop for t in tokens)]
+
+
+def agy_argv(rest):
+    """The command the wrapper runs for the caller's arguments: the stream format it reads, and
+    the prompt as `--print=<prompt>` — the one form a prompt opening with `---` frontmatter or
+    `-m ` survives (as `-p`'s next argument it was "bad flag syntax", measured)."""
+    flags = agy_flags(rest)
+    keep = [t for n, _, tokens in flags if n not in (*AGY_PROMPT, "C") for t in tokens]
+    return ["agy", *keep, "--output-format", "stream-json",
+            f"--print={agy_value(flags, AGY_PROMPT)}"]
+
+
+def _agy_event(line):
+    """One line of agy's stream as an event, or None — stderr text, or not JSON at all."""
+    try:
+        ev = json.loads(line)
+    except ValueError:
+        return None
+    return ev if isinstance(ev, dict) else None
+
+
+def _agy_tool(step):
+    """(tool name, its parameters, its output so far) of a `tool` step."""
+    info = step.get("tool_info") if isinstance(step.get("tool_info"), dict) else {}
+    params = info.get("parameters") if isinstance(info.get("parameters"), dict) else {}
+    return (str(step.get("tool_name") or info.get("name") or "tool"), params,
+            str(info.get("output") or ""))
+
+
+def _agy_target(params):
+    """A tool's parameters on one line: the path it writes, the query it runs."""
+    return " ".join(str(v) for v in params.values() if isinstance(v, (str, int, float)))
+
+
+def agy_excerpt(text, limit=None):
+    """What triage reads of an agy lane's raw log in place of a stderr tail: agy's stderr lines,
+    each finished tool with the end of its output, and an ERROR result's text — never the JSON."""
+    keep, errors = [], set()
+    for ln in text.splitlines():
+        ev = _agy_event(ln)
+        if ev is None:
+            if ln.strip() and ln.rstrip() not in errors:
+                keep.append(ln.rstrip())
+            continue
+        step, result = ev.get("step_update"), ev.get("result")
+        if (isinstance(step, dict) and step.get("step_type") == "tool"
+                and step.get("state") == "DONE"):
+            name, params, out = _agy_tool(step)
+            keep.append(f"{name}: {one_line(_agy_target(params), 200)}")
+            if out.strip():
+                keep.append(out.strip()[-AGY_EXCERPT_CHARS:])
+        elif isinstance(result, dict) and result.get("status") != "SUCCESS":
+            err = f"error: {result.get('error') or result.get('status')}"
+            if err not in "\n".join(keep):  # agy prints the same lines on stderr, either first
+                keep.append(err)
+                errors.update(err.splitlines())
+    return "\n".join(keep)[-(limit or TRIAGE_STDERR_TAIL):]
+
+
+class AgyLane(Lane):
+    """An agy lane as its wrapper sees it (§3.6, "The agy executor"): the same record, compact
+    stream and item rows as a codex lane, read off agy's `--output-format stream-json` — one
+    JSON event a line on stdout — instead of codex's stderr grammar. agy's stderr (empty on
+    success, `error: …` on a failure) is read with it, line by line into the same raw log.
+
+    What differs from a codex lane is what agy gives: the final message arrives inside the
+    `result` event, so the wrapper extracts the report (`response`, `deliver`) rather than
+    passing stdout through; usage is in the stream, per model call; and there is no capacity
+    signature on record, so `capacity` never turns true and the lane has one attempt. The
+    record keeps the field names codex lanes wrote first — `codex_session` holds the
+    conversation id, `codex_args` the arguments a resume starts from — and its `exec` slot
+    (`agy/…`) says whose they are."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.tools = {}  # step_index → item number of a tool still running
+        self.texts = {}  # step_index → an agent message so far (it arrives in small deltas)
+        self.spent = {}  # step_index → the usage of one finished model call
+        self.error = None  # an ERROR result's text
+        self.stderr = []  # agy's first stderr lines: the only word of a run that died early
+
+    def streams(self, child):
+        return (child.stdout, child.stderr)
+
+    def feed(self, line):
+        self.tail.append(line)
+        ev = _agy_event(line)
+        if ev is None:
+            if line.strip() and len(self.stderr) < 20:
+                self.stderr.append(line.strip())
+            return
+        kind = ev.get("event")
+        body = ev.get(kind) if isinstance(kind, str) and isinstance(ev.get(kind), dict) else {}
+        if kind == "init":
+            self.model = agy_model(str(body.get("model") or ""))[0]  # a resume's init names none
+            self.session(ev.get("conversation_id"))
+        elif kind == "step_update":
+            self.step(body)
+        elif kind == "result":
+            self.session(body.get("conversation_id"))
+            if body.get("status") == "SUCCESS":
+                self.response = str(body.get("response") or "")
+            else:  # never a report: the lane's end, said as what it is
+                self.error = str(body.get("error") or body.get("status") or "no status")
+                self._event(f"error: {one_line(self.error, LANE_SAID_CHARS)}")
+
+    def session(self, sid):
+        if sid and not self.session_id:
+            self.session_id = self.rec["codex_session"] = str(sid)
+            self._event(f"started: {self.model or 'agy'} · session {self.session_id}")
+
+    def step(self, step):
+        i, done = step.get("step_index"), step.get("state") == "DONE"
+        if isinstance(step.get("usage"), dict):
+            self.spent[i] = step["usage"]
+        if step.get("step_type") == "agent_response":
+            self.texts[i] = self.texts.get(i, "") + str(step.get("text_delta") or "")
+            if done:
+                self.said(i)
+        elif step.get("step_type") == "tool":
+            name, params, out = _agy_tool(step)
+            if i not in self.tools:
+                self.items.n += 1
+                self.tools[i] = self.items.n
+                target = _agy_target(params)
+                if name == "run_command":
+                    self.rec["cmds"] += 1
+                    self._event(f"exec: {one_line(target, LANE_EXEC_CHARS)}")
+                else:
+                    self._event(f"{name}: {one_line(target, LANE_EXEC_CHARS)}")
+                    target = f"{name} {target}".strip()
+                self.items.write({"k": "exec", "n": self.tools[i], "cmd": cut_middle(target)})
+            if done:
+                head, mark, body = out.partition(AGY_OUTPUT_MARK)
+                rc = AGY_EXIT_RE.search(head) if name == "run_command" else None
+                text = (body if mark else out).replace("\r\n", "\n").strip("\n")
+                self.items.write({
+                    "k": "done", "n": self.tools.pop(i), "rc": int(rc.group(1)) if rc else None,
+                    "ms": int(float(step.get("duration_seconds") or 0) * 1000),
+                    "out": cut_middle(text), "lines": len(text.splitlines())})
+
+    def said(self, i):
+        """An agent message, whole: one row and one compact line, never one per delta."""
+        text = self.texts.pop(i, "").strip()
+        if text:
+            self.items.write({"k": "said", "text": cut_middle(text)})
+            self._event(f"said: {first_sentence(text)}")
+
+    def usage(self):
+        """What this run spent: the sum of its model calls' usage. Not the `result` event's —
+        that one counts the whole conversation, so a resume would be billed its first turn
+        again (measured: 19,454 input after a 9,863 first turn and a 9,591 second) — and a
+        fresh run's steps add up to its result exactly. agy's `input_tokens` leave cache reads
+        out and `output_tokens` hold the thinking tokens, so they map onto the ledger's fields
+        (§3.2: `tin` includes cache reads) as below. No call finished → None."""
+        if not self.spent:
+            return None
+        try:
+            fresh, cached, out = (sum(int(u.get(k) or 0) for u in self.spent.values()) for k in
+                                  ("input_tokens", "cache_read_tokens", "output_tokens"))
+        except (TypeError, ValueError) as err:
+            print(f"dispatch: agy usage not read ({err}) — no usage row", file=sys.stderr)
+            return None
+        u = {"tokens": fresh + cached + out, "tin": fresh + cached, "tcached": cached,
+             "tout": out}
+        model = self.model or self.rec["exec"].split("/")[1]
+        if model and model != "unset":
+            u["model"] = model
+        return u
+
+    def excerpt(self):
+        return agy_excerpt("".join(self.tail))
+
+    def deliver(self, *sinks):
+        """The final message, to each open binary file given: the wrapper's own stdout, the
+        lane's report. An ERROR result delivers nothing. A reader that went away costs its
+        copy only (tee_stdout)."""
+        for f in sinks:
+            if f is not None and self.response is not None:
+                try:
+                    f.write(self.response.encode())
+                    f.flush()
+                except (ValueError, OSError):
+                    pass
+
+    def finish(self, rc, status):
+        for i in list(self.texts):  # a message a stop cut short
+            self.said(i)
+        if rc and self.error is None and self.stderr:  # agy died before any result event
+            self._event(f"error: {one_line(self.stderr[0], LANE_SAID_CHARS)}")
+        super().finish(rc, status)
+
+
+class CodexExec:
+    """`codex exec` as a lane's executor — the first one, and the default. An executor is this
+    much: its name on the exec axis, the Lane that reads its stream, and its argv grammar (the
+    label, the session a resume names, where the prompt and the working root are)."""
+    name = "codex"
+    lane = Lane
+    ladder = True  # the price sheet's tiers and the plan's suggestions are about its models
+    # stdout is the agent's own output: passed through and kept as the report, and the final
+    # message alone is asked for in a file (`--output-last-message`) when the judge reads it.
+    stdout_report = True
+    session_file = True  # khala-codex binds a resumed session by .khala-codex-session
+    label_hint = "pass -m and -c model_reasoning_effort=… to label it"
+
+    @staticmethod
+    def problem(rest):
+        return None  # codex's grammar is codex's to refuse
+
+    @staticmethod
+    def label(rest):
+        return exec_label(rest)
+
+    @staticmethod
+    def session(rest):
+        return resumed_session(rest)
+
+    @staticmethod
+    def resuming(rest):
+        return codex_resume_at(rest[:-1]) is not None
+
+    @staticmethod
+    def brief(rest):
+        return prompt_of(rest)
+
+    @staticmethod
+    def workdir(rest, cwd):
+        return lane_dir(rest, cwd)
+
+    @staticmethod
+    def resume_args(rest, cwd):
+        return codex_resume_args(rest, cwd)
+
+    @staticmethod
+    def resume_tail(sid):
+        return ["resume", sid]
+
+    @staticmethod
+    def entry_args(en):
+        """A batch entry's launch shape (prompt always last, behind `--`: a brief opening with
+        `---` frontmatter or `-m ` is otherwise argv, not prompt)."""
+        return ["-m", en["model"], "-c", f"model_reasoning_effort={en['effort']}", *en["args"],
+                "--", en["prompt"]]
+
+    @staticmethod
+    def excerpt(text, limit=None):
+        return strip_codex_noise(text, limit or TRIAGE_STDERR_TAIL)
+
+    @staticmethod
+    def popen(rest, env, cwd, stdout):
+        """stdout is the agent's own output — the report — and goes where the caller says."""
+        return subprocess.Popen(["codex", "exec", *rest], stdin=subprocess.DEVNULL, stdout=stdout,
+                                stderr=subprocess.PIPE, env=env, cwd=cwd, start_new_session=True)
+
+
+class AgyExec:
+    """`agy` (Antigravity CLI) as a lane's executor (§3.6, "The agy executor")."""
+    name = "agy"
+    lane = AgyLane
+    # Its usage is priced off the sheet's gemini rows, but the plan's ladder is codex's
+    # (price_ladder reads the gpt rows): nothing suggests an agy model, and none may be unset.
+    ladder = False
+    stdout_report = False  # stdout is the event stream; the report is extracted (AgyLane)
+    session_file = False
+    label_hint = "pass --model and --effort to label it"
+    problem = staticmethod(agy_problem)
+    label = staticmethod(agy_label)
+    workdir = staticmethod(agy_workdir)
+    resume_args = staticmethod(agy_resume_args)
+
+    @staticmethod
+    def session(rest):
+        return agy_value(agy_flags(rest), AGY_SESSION)
+
+    @staticmethod
+    def resuming(rest):
+        return any(n in (*AGY_SESSION, *AGY_CONTINUE) for n, _, _ in agy_flags(rest))
+
+    @staticmethod
+    def brief(rest):
+        return agy_value(agy_flags(rest), AGY_PROMPT)
+
+    @staticmethod
+    def resume_tail(sid):
+        return ["--conversation", sid, "-p"]
+
+    @staticmethod
+    def entry_args(en):
+        return ["--model", en["model"], "--effort", en["effort"], *en["args"],
+                f"--print={en['prompt']}"]
+
+    @staticmethod
+    def excerpt(text, limit=None):
+        return agy_excerpt(text, limit or TRIAGE_STDERR_TAIL)
+
+    @staticmethod
+    def popen(rest, env, cwd, stdout):
+        """Both pipes are the wrapper's to read (AgyLane.streams); `stdout` is not agy's to
+        write — the report is extracted and delivered after. agy has no working-directory
+        flag, so the leading `-C <dir>` becomes the child's cwd."""
+        return subprocess.Popen(agy_argv(rest), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, env=env,
+                                cwd=agy_workdir(rest, cwd or Path.cwd()), start_new_session=True)
+
+
+# The executors `hippo dispatch` can run a lane on — single (`--executor`) and batch (the
+# manifest's `executor`). Not the ledger vocabulary: EXECUTORS also names what only the scribe sees.
+LANE_EXECUTORS = {"codex": CodexExec, "agy": AgyExec}
+
+
+def lane_executor(rec):
+    """Whose lane a record is: the first slot of its `exec`. A record with any other — none at
+    all, on one written before there was a second executor — is codex's."""
+    return LANE_EXECUTORS.get(str(rec.get("exec") or "").split("/")[0], CodexExec)
+
+
+def session_records(hp, ex, sid):
+    """The lane records of `ex` whose session is `sid` (`.hippo/lanes/`, kept a week)."""
+    if not sid or hp is None:
+        return []
+    return [r for p in (hp / "lanes").glob("d*.json") if (r := read_record(p))
+            and r.get("codex_session") == sid and lane_executor(r) is ex]
+
 
 def run_dispatch(argv):
     """DESIGN §3.6. A failed record never blocks the launch — this surface's real job is running
-    codex and the ledger is a side effect. But a lost record always makes a sound."""
-    # After a `--` every token belongs to codex — a --batch there is not ours to read.
+    the executor (codex, or agy with `--executor agy`: LANE_EXECUTORS) and the ledger is a side
+    effect. But a lost record always makes a sound."""
+    # After a `--` every token belongs to the executor — a --batch there is not ours to read.
     head = argv[: argv.index("--")] if "--" in argv else argv
     if "--batch" in head:
         return run_batch(argv)
     if "--watch" in head:
         return run_watch(argv)
-    kind, scope, task, depth, fast, rest = split_dispatch_argv(argv)
+    kind, scope, task, depth, fast, rest, ex = split_dispatch_argv(argv)
+    problem = ex.problem(rest) or (
+        "--fast is codex's service tier" if fast and ex is not CodexExec else None)
+    if problem:
+        die(f"dispatch: {problem}\n{DISPATCH_USAGE}", 2)
     hp = find_hippo()
-    kind, scope, task, depth, labels_note = resumed_labels(hp, rest, kind, scope, task, depth)
+    kind, scope, task, depth, labels_note = resumed_labels(hp, rest, kind, scope, task, depth,
+                                                           ex)
     if fast:
         # Prepended, so a caller's own -c service_tier=… later in argv still wins (codex takes
         # the last -c for a key). exec_label never reads it: the tier is a launch condition,
@@ -3983,18 +4448,18 @@ def run_dispatch(argv):
     # A launch from inside a lane is a child: record who spawned it (§9.5 — an unintended
     # depth-2 becomes an event in the ledger, not a prohibition nobody can check).
     parent = os.environ.get("HIPPO_DISPATCH", "")
-    exec_, exec_note = resumed_exec(hp, rest, exec_label(rest))
+    exec_, exec_note = resumed_exec(hp, rest, ex.label(rest), ex)
     if labels_note or exec_note:  # one line for what a resume took from its lane
         said = "; ".join(n for n in (labels_note, exec_note) if n)
-        print(f"dispatch: resume of session {resumed_session(rest)}: {said}", file=sys.stderr)
+        print(f"dispatch: resume of session {ex.session(rest)}: {said}", file=sys.stderr)
     check_fanout(hp, parent, exec_.split("/")[1])
-    # The lane's files (§3.6): codex's raw stderr, its stdout (the report) and the record,
+    # The lane's files (§3.6): the executor's raw stream, the report and the record,
     # written before the id is printed so a watcher never races the record into existence.
     # With no .hippo/ there is no record and the raw log goes to a temp file the last line names.
     ld = lanes_dir_or_note(hp) if hp is not None else None
     # Its khala name, claimed by its record before the ledger row names it.
-    kh = khala_lane(khala_main(os.environ), os.environ, did, task, rest,
-                    lane_dir(rest, Path.cwd()), ld)
+    workdir = ex.workdir(rest, Path.cwd())
+    kh = khala_lane(khala_main(os.environ), os.environ, did, task, rest, workdir, ld, ex)
     bad = "no .hippo/"
     if hp is None:
         print("dispatch: no .hippo/ — skipping the dispatch record", file=sys.stderr)
@@ -4018,8 +4483,8 @@ def run_dispatch(argv):
         fd, name = tempfile.mkstemp(prefix=f"hippo-{did}-", suffix=".log")
         os.close(fd)
         log, report_copy, record = Path(name), None, None
-    lane = Lane(did, scope, exec_, record, log, report_copy, kind, task, depth,
-                codex_resume_args(rest, Path.cwd()), khala=kh)
+    lane = ex.lane(did, scope, exec_, record, log, report_copy, kind, task, depth,
+                   ex.resume_args(rest, Path.cwd()), khala=kh)
     print(f"dispatch:{did}", flush=True)
     if kh:
         lane.say(khala_said(kh))
@@ -4041,11 +4506,12 @@ def run_dispatch(argv):
         # A dispatch that resumes a session (a `resume:` line) ends on a continuation, not the
         # task — that is in the session. No brief, then: no notes priced on the continuation,
         # and a triage that reads none rather than the wrong text (prompt_of).
-        brief = prompt_of(rest) if codex_resume_at(rest[:-1]) is None else None
+        brief = None if ex.resuming(rest) else ex.brief(rest)
         if brief is not None:
-            dispatch_launch_notes(hp, kind, scope, brief, rest)
-        report = output_last_message(rest)
-        if report is None:
+            dispatch_launch_notes(hp, kind, scope, brief, rest, ex)
+        # codex's final message is asked for in a file; agy's is in its stream (AgyLane).
+        report = output_last_message(rest) if ex.stdout_report else None
+        if report is None and ex.stdout_report:
             fd, name = tempfile.mkstemp(prefix="hippo-report-", suffix=".txt")
             os.close(fd)
             # Prepended like --fast: an exec-level option, ahead of any subcommand codex takes.
@@ -4055,7 +4521,8 @@ def run_dispatch(argv):
     # 0.156.1) and run to megabytes, so stderr goes whole to the raw log and the shell gets the
     # compact stream instead; stdout passes through byte for byte and is kept as the report.
     # The wrapper interprets nothing bound for codex. stdin closed: left open, codex exec
-    # blocks. A session of its own, so the lane's signal is the wrapper's to forward — from
+    # blocks. An agy lane's two streams are both the wrapper's to read (AgyExec.popen), and its
+    # report is delivered from the stream's last event. A session of its own, so the lane's signal is the wrapper's to forward — from
     # here on, not before: a signal during the launch notes takes its default action, rather
     # than being swallowed while codex starts anyway only to be killed.
     for s in LANE_SIGNALS:
@@ -4068,17 +4535,19 @@ def run_dispatch(argv):
                 report.write_bytes(b"")  # the last attempt's message, never an earlier one's
             argv = rest if tail is None else [*capture, *lane.rec["codex_args"], *tail]
             try:
-                child = subprocess.Popen(
-                    ["codex", "exec", *argv], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE, env=env, start_new_session=True,
-                )
+                child = ex.popen(argv, env, None, subprocess.PIPE)
             except OSError as err:
-                print(f"dispatch: could not run codex: {err}", file=sys.stderr)
-                raw.write(f"could not run codex: {err}\n".encode())
+                print(f"dispatch: could not run {ex.name}: {err}", file=sys.stderr)
+                raw.write(f"could not run {ex.name}: {err}\n".encode())
                 return 127, False
             lane.launched(child.pid)
             with contextlib.ExitStack() as files:
                 copy = files.enter_context(report_copy.open("wb")) if report_copy else None
+                if not ex.stdout_report:
+                    pump_lane(child, lane, raw)
+                    rc = child.wait()
+                    lane.deliver(sys.stdout.buffer, copy)
+                    return rc, False
                 tee = threading.Thread(target=tee_stdout, args=(child.stdout, copy), daemon=True)
                 tee.start()
                 pump_lane(child, lane, raw)
@@ -4089,7 +4558,7 @@ def run_dispatch(argv):
         rc, _ = run_lane(lane, run_once, raw, lane.rec.get("codex_args"))
     status = "killed" if lane.signal is not None else "exited"
     lane.finish(rc, status)
-    usage = collect_usage(lane.session_id, lane.model, lane.footer_total, lane.since)
+    usage = lane.usage()
     if bad is None and usage is not None:
         append_event(hp, {"ev": "usage", "ref": did, **usage}, src="wrapper")
     how = f"killed by {lane.rec['signal']}" if lane.signal is not None else "exited"
@@ -4097,12 +4566,12 @@ def run_dispatch(argv):
     lane.say(f"{how} rc={rc} · {lane.rec['cmds']} cmds{tokens} · raw log {log}")
     t = None
     if on:
-        ex = {"rc": rc, "check_rc": None}
-        state = triage_state(scope, kind, brief, ex,
+        exit_ = {"rc": rc, "check_rc": None}
+        state = triage_state(scope, kind, brief, exit_,
                              executor_claims(read_ledger(hp)).get(did) if hp else None,
-                             _read_text(report) or None, strip_codex_noise("".join(lane.tail)),
-                             None, lane_dir(rest, Path.cwd()))
-        t = triage(hp, state, ex, did if bad is None else None)
+                             (_read_text(report) if report else lane.response) or None,
+                             lane.excerpt(), None, workdir)
+        t = triage(hp, state, exit_, did if bad is None else None)
         print(f"dispatch: {triage_line(t)}" if t["route"] else
               f"dispatch: no triage — the judge did not answer ({t['jev']['reason']})",
               file=sys.stderr)
@@ -4405,7 +4874,8 @@ def codex_resume_args(args, cwd):
 
 
 def resume_command(rec):
-    """The `hippo dispatch` command that resumes a lane's codex session, from its record — for
+    """The `hippo dispatch` command that resumes a lane's session (a codex session, an agy
+    conversation — the record's `exec` says which), from its record — for
     a lane that ended killed, on a model-capacity error the wrapper did not resume away (its
     resumes used up, or a batch entry's timeout too near), or whose triage named a cause a
     resume can clear (transient, environment), and for a lane with a khala name however it
@@ -4421,14 +4891,16 @@ def resume_command(rec):
     if not sid or not isinstance(args, list) or not kind:
         return None
     scope = str(rec.get("scope") or "")
-    argv = ["hippo", "dispatch", "--kind", kind, "--scope",
+    ex = lane_executor(rec)
+    argv = ["hippo", "dispatch", *(["--executor", ex.name] if ex is not CodexExec else []),
+            "--kind", kind, "--scope",
             scope if scope.endswith(" (resumed)") else f"{scope} (resumed)"]
     if rec.get("task"):
         argv += ["--task", rec["task"]]
     if rec.get("depth"):
         argv += ["--depth", str(rec["depth"])]
     # The continuation is fixed text with nothing a shell expands, so double quotes hold it.
-    return f'{shlex.join([*argv, "--", *args, "resume", sid])} "{RESUME_CONTINUE}"'
+    return f'{shlex.join([*argv, "--", *args, *ex.resume_tail(sid)])} "{RESUME_CONTINUE}"'
 
 
 def output_last_message(rest):
@@ -4443,13 +4915,14 @@ def output_last_message(rest):
     return None
 
 
-def dispatch_launch_notes(hp, kind, scope, brief, rest):
+def dispatch_launch_notes(hp, kind, scope, brief, rest, ex):
     """The plan's two readings of one brief, as stderr notes before the launch: a routed tier
     two steps from what the difficulty demands, and a clash with a directive the lane will
-    obey. Notes only — the launch goes ahead whatever they say."""
-    ans, _ = route_brief(hp, scope, kind, brief)
+    obey. Notes only — the launch goes ahead whatever they say. The tier reading is about the
+    price sheet's ladder, so it is asked only for an executor that has one (codex)."""
+    ans, _ = route_brief(hp, scope, kind, brief) if ex.ladder else ({}, None)
     scores = plan_scores(ans)
-    _, model, effort = exec_label(rest).split("/")
+    _, model, effort = ex.label(rest).split("/")
     if scores is not None:
         prices = load_prices()
         note = tier_note(scores, jev_policy("route"), model, effort,
@@ -4488,7 +4961,7 @@ MANIFEST_DEFAULTS = {"kind": None, "executor": "codex", "model": None, "effort":
                      "depth": 0, "task": "", "args": [], "briefs": [], "check": "",
                      "timeout": 3600, "cwd": ""}
 ENTRY_KEYS = ("id", "scope", "brief", "prompt", "vars")
-BATCH_EXECUTORS = ("codex",)  # the adapters that exist — not the ledger vocabulary
+BATCH_EXECUTORS = ("codex", "agy")  # the adapters that exist (LANE_EXECUTORS) — not the ledger vocabulary
 # Named so a manifest written for the retired adapter learns what replaced it (DESIGN §4):
 # ~28k tokens of fixed cache creation per `claude -p` call, and 3 wrapper rows ever.
 RETIRED_CLAUDE = ("executor claude retired in 1.15.0 (claude -p lanes cost ~28k tokens of "
@@ -4657,7 +5130,9 @@ def load_manifest(mp, plan=False):
             problems.append(f"{where}: unknown key: {k}")
         cfg = {**base, **{k: v for k, v in en.items() if k in MANIFEST_DEFAULTS}}
         # Unset is exactly None, so `model: ""` is still the error it is for a launch.
-        unset = {f for f in ("model", "effort") if plan and cfg[f] is None}
+        # Only for an executor the plan can route (codex): nothing suggests an agy model.
+        routable = getattr(LANE_EXECUTORS.get(cfg["executor"]), "ladder", False)
+        unset = {f for f in ("model", "effort") if plan and routable and cfg[f] is None}
         for f in ("kind", "model"):
             if f not in unset and (not isinstance(cfg[f], str) or not cfg[f].strip()):
                 problems.append(f"{where}: {f} is required (in defaults or the entry)")
@@ -4720,24 +5195,23 @@ def load_manifest(mp, plan=False):
         cwd = Path(cwd).resolve() if cwd else Path.cwd()
         if not cwd.is_dir():
             problems.append(f"{where}: cwd is not a directory: {cfg['cwd']}")
-        entries.append({"id": eid, "scope": scope, "kind": cfg["kind"],
-                        "executor": cfg["executor"], "model": cfg["model"],
-                        "effort": cfg["effort"], "depth": cfg["depth"], "task": cfg["task"],
-                        "args": args, "check": check, "timeout": cfg["timeout"],
-                        "prompt": prompt, "cwd": str(cwd)})
+        en = {"id": eid, "scope": scope, "kind": cfg["kind"],
+              "executor": cfg["executor"], "model": cfg["model"],
+              "effort": cfg["effort"], "depth": cfg["depth"], "task": cfg["task"],
+              "args": args, "check": check, "timeout": cfg["timeout"],
+              "prompt": prompt, "cwd": str(cwd)}
+        ex = LANE_EXECUTORS.get(cfg["executor"])
+        if ex is not None and all(isinstance(en[f], str) for f in ("model", "effort")):
+            bad = ex.problem(ex.entry_args(en))  # what a single launch would refuse, said here
+            if bad:
+                problems.append(f"{where}: {bad}")
+        entries.append(en)
     if retired:
         problems.append(RETIRED_CLAUDE)
     if problems:
         die(f"dispatch --batch: {mp}: {len(problems)} problem(s)\n"
             + "\n".join(f"  - {p}" for p in problems), 2)
     return conc, entries
-
-
-def adapter_argv(en):
-    """The launch shape (prompt always last, behind `--`: a brief opening with `---`
-    frontmatter or `-m ` is otherwise argv, not prompt)."""
-    return ["codex", "exec", "-m", en["model"], "-c",
-            f"model_reasoning_effort={en['effort']}", *en["args"], "--", en["prompt"]]
 
 
 def journal_state(journal):
@@ -4829,10 +5303,11 @@ def _read_text(path):
         return None
 
 
-def stderr_excerpt(path, limit=TRIAGE_STDERR_TAIL):
-    """The tail of a lane's stderr file with the codex banner and footer dropped."""
+def stderr_excerpt(path, ex, limit=TRIAGE_STDERR_TAIL):
+    """The tail of a batch lane's raw log (`<id>.err`) as its executor `ex` reads it for triage:
+    codex's stderr with the banner and footer dropped, agy's stream as its errors and tool ends."""
     text = _read_text(path)
-    return None if text is None else strip_codex_noise(text, limit)
+    return None if text is None else ex.excerpt(text, limit)
 
 
 def strip_codex_noise(text, limit=TRIAGE_STDERR_TAIL):
@@ -5099,9 +5574,10 @@ def triage_entry(hp, en, ex, outdir, claim, jrnl):
     eid = en["id"]
     state = triage_state(en.get("scope"), en.get("kind"), en.get("prompt"), ex, claim,
                          lane_report(en, outdir),
-                         stderr_excerpt(outdir / f"{eid}.err"),
+                         stderr_excerpt(outdir / f"{eid}.err", LANE_EXECUTORS[en["executor"]]),
                          _read_text(outdir / f"{eid}.check"),
-                         lane_dir(en.get("args"), en["cwd"]))
+                         LANE_EXECUTORS[en["executor"]].workdir(en.get("args") or [],
+                                                                en["cwd"]))
     t = triage(hp, state, ex, ex.get("dispatch"))
     rec = {"t": now_iso(), "event": "triage", "id": eid, "attempt": ex.get("attempt"),
            "dispatch": ex.get("dispatch"), **t}
@@ -5122,7 +5598,7 @@ def cluster_excerpt(en, outdir):
     rest of a report is volume without signal for that one."""
     text = _read_text(outdir / f"{en['id']}.check")
     if text is None:
-        text = stderr_excerpt(outdir / f"{en['id']}.err") or ""
+        text = stderr_excerpt(outdir / f"{en['id']}.err", LANE_EXECUTORS[en["executor"]]) or ""
     parts = ["\n".join(text.splitlines()[-CLUSTER_EXCERPT_LINES:])]
     for ln in (_read_text(outdir / f"{en['id']}.out") or "").splitlines():
         if CLUSTER_ERROR_RE.search(ln):
@@ -5590,7 +6066,7 @@ def plan_entry(hp, en, cells, ladder, policy, prices, live):
         note = tier_note(scores, policy, en["model"], en["effort"], ladder, prices)
         if note:
             notes.append(note)
-    if scores is not None and ladder:
+    if scores is not None and ladder and LANE_EXECUTORS[en["executor"]].ladder:
         effort = "high" if scores[1] >= _thr(policy, "high_effort_novelty", 2.0) else "medium"
         tier, evidence, note = plan_adjust(en, effort, plan_tier(scores, policy), ladder,
                                            cells, policy)
@@ -6009,9 +6485,10 @@ class BatchRun:
                 self.state["warned"] = True
                 if first:
                     print(msg, file=sys.stderr)
-            cmd = adapter_argv(en)
-            kh = khala_lane(self.khala, os.environ, did, en["task"], cmd[2:],
-                            lane_dir(cmd[2:], en["cwd"]), self.ld)
+            ex = LANE_EXECUTORS[en["executor"]]
+            rest = ex.entry_args(en)
+            kh = khala_lane(self.khala, os.environ, did, en["task"], rest,
+                            ex.workdir(rest, en["cwd"]), self.ld, ex)
             e.update(khala_fields(kh, KHALA_LEDGER))
             if bad:
                 # Same stance as single dispatch: a lost record makes a sound, never a blocked launch.
@@ -6033,9 +6510,9 @@ class BatchRun:
         # The same lane machinery as a single dispatch (§3.6): <id>.err keeps its shape (the
         # raw stderr, byte for byte), the compact stream joins the batch's own stderr, and the
         # record lands in .hippo/lanes/ under the dispatch id.
-        lane = Lane(did, en["scope"], e["exec"], self.ld / f"{did}.json" if self.ld else None,
-                    err_p, out_p, en["kind"], en["task"], en["depth"],
-                    codex_resume_args(cmd[2:], en["cwd"]), face=self.face, khala=kh)
+        lane = ex.lane(did, en["scope"], e["exec"], self.ld / f"{did}.json" if self.ld else None,
+                       err_p, out_p, en["kind"], en["task"], en["depth"],
+                       ex.resume_args(rest, en["cwd"]), face=self.face, khala=kh)
         if self.face:
             # The Workflow face's relay greps this, as it does a single dispatch's — printed
             # once the record exists, so a watcher never races it into existence.
@@ -6046,20 +6523,21 @@ class BatchRun:
         deadline = None if en["timeout"] is None else time.monotonic() + en["timeout"]
 
         def run_once(tail):
-            argv = cmd if tail is None else ["codex", "exec", *lane.rec["codex_args"], *tail]
+            argv = rest if tail is None else [*lane.rec["codex_args"], *tail]
             with out_p.open("wb") as fo:  # the report is the last attempt's
                 try:
-                    child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=fo,
-                                             stderr=subprocess.PIPE, env=env, cwd=en["cwd"],
-                                             start_new_session=True)
+                    child = ex.popen(argv, env, en["cwd"], fo)
                 except OSError as oe:
-                    fe.write(f"could not run {argv[0]}: {oe}\n".encode())
+                    fe.write(f"could not run {ex.name}: {oe}\n".encode())
                     return 127, False
                 lane.launched(child.pid)
                 if tail is None:
                     self.note(f"{lane.label}: started")
                 timed_out = pump_lane(child, lane, fe, deadline)
-                return child.wait(), timed_out
+                rc = child.wait()
+                if not ex.stdout_report:
+                    lane.deliver(fo)
+                return rc, timed_out
 
         # Running from before the launch to after the last attempt: a signal reaches the lane
         # in a capacity wait too, and one that lands before codex starts kills it as it starts.
@@ -6079,7 +6557,7 @@ class BatchRun:
         lane.finish(rc, "killed" if lane.signal is not None or timed_out else "exited")
 
         # Cost was incurred whatever rc says; a parse gap stays a gap in the ledger too.
-        usage = collect_usage(lane.session_id, lane.model, lane.footer_total, lane.since)
+        usage = lane.usage()
         # A usage row must join to a dispatch row: when the dispatch record failed, the
         # tokens still reach the journal below, just not the ledger.
         if usage is not None and hp is not None and bad is None:

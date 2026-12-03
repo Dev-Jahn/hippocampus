@@ -59,6 +59,10 @@ test('a lane row shows its lane: scope, elapsed, commands, last event', async ($
   const w = machine(on, { files: { ...relayed, [`/w/.hippo/lanes/${DID}.json`]: lane() }, dirs: ['/w', '/w/.hippo'], live: [4242] })
   expect(await body($, w, {})).toBe('codex · pass2 tensorize · 2h00m · 14 cmds · exec: pytest -q tests/test_pass2.py')
 })
+test('an agy lane is named as one', async ($, on) => {
+  const w = machine(on, { files: { ...relayed, [`/w/.hippo/lanes/${DID}.json`]: lane({ exec: 'agy/gemini-4-hydrogen/low' }) }, dirs: ['/w', '/w/.hippo'], live: [4242] })
+  expect(await body($, w, {})).toMatch(/^agy · pass2 tensorize · /)
+})
 
 test('every other agent type is never entered', async ($, on) => {
   const w = machine(on, { files: { ...relayed, [`/w/.hippo/lanes/${DID}.json`]: lane() }, dirs: ['/w', '/w/.hippo'], live: [4242] })

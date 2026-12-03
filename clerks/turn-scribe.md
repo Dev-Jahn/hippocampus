@@ -51,10 +51,11 @@ events: only the four kinds below are allowed, with exactly these field names.
    (`claude`), or a spawned agent on a Codex transcript (`subagent`):
    `{"ev":"dispatch","id":"<new id, 8 chars or fewer>","kind":"<work-type tag>","exec":"<executor/model/effort>","scope":"<one line>"}`.
 
-   **Never record a `codex` launch.** `hippo dispatch` writes those itself, from the argv it was
+   **Never record a `codex` launch** — nor an `agy` one (`hippo dispatch --executor agy`, the
+   Antigravity CLI). `hippo dispatch` writes those itself, from the argv it was
    given, at the moment it ran — you would only be restating it from a paraphrase. If a codex run
    in the digest has no record, that gap is the honest record of a launch that bypassed the
-   wrapper; do not fill it. The writer rejects a codex dispatch from you. A `hippo:lane` Agent
+   wrapper; do not fill it. The writer rejects a codex or agy dispatch from you. A `hippo:lane` Agent
    call (in a Workflow script too) is one of these: a relay whose prompt is a `hippo dispatch`
    command — never a `claude` session, whatever model the command names.
 
@@ -88,6 +89,7 @@ events: only the four kinds below are allowed, with exactly these field names.
    | executor | what it is |
    |---|---|
    | `codex` | an external `codex exec` process — **never yours to record; see above** |
+   | `agy` | an external `agy` (Antigravity CLI) process — **never yours to record; see above** |
    | `claude` | another Claude Code session (a peer machine, a headless run started by hand) |
    | `fork` | a subagent that inherits this session's context (effort is `inherit`) |
    | `subagent` | an anonymous subagent, no inherited context |

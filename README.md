@@ -29,13 +29,13 @@ The plugin, its slash commands, and the CLI are all named `hippo`.
 
 - **CLI** (`bin/hippo`) — `.hippo/` project data: tasks, ledger, priors.
 - **lanes** (`.hippo/lanes/`) — `hippo dispatch` keeps each codex lane's raw stderr
-  (`<id>.log`), its final message (`<id>.out`) and a small record (`<id>.json`); the shell
+  (`<id>.log`; an agy lane's event stream, with `--executor agy`), its final message (`<id>.out`) and a small record (`<id>.json`); the shell
   sees one short line per command or message instead of megabytes of codex output, and
   `hippo dispatch --watch <id>` blocks until a lane ends and prints its final lines. A batch
   keeps a record of its own (`batch:<id>`), so in Claude Code it is one agent row — or, through
   the Workflow its `--dry-run` writes, one watched agent per lane.
-- **4 hooks** (`hooks/hooks.json` on both hosts, plus Claude Code's
-  `hooks/claude-hooks.json`) — `SessionStart` re-injects a ≤6-line status
+- **4 hooks** (`hooks/hooks.json` on Claude Code and Codex, plus Claude Code's
+  `hooks/claude-hooks.json`; Antigravity reads the root `hooks.json`, `SessionStart` alone) — `SessionStart` re-injects a ≤6-line status
   block (survives compaction); `Stop` fires the scribe clerk detached, never
   blocking; in Claude Code, `SubagentStart` hands each subagent the directives
   addressed to executors and one line saying hippo's task, directive and outcome
@@ -64,7 +64,7 @@ everywhere — zero bytes on stdout/stderr, exit 0.
 
 ## Install & init
 
-hippo is one plugin for two hosts.
+hippo is one plugin for three hosts.
 
 **Claude Code** — install from the marketplace:
 
@@ -88,6 +88,18 @@ and again after each compaction (executor-audience directives plus the report li
 Codex also does not put a plugin's `bin/` on `PATH`; the skills resolve `bin/hippo`
 relative to themselves, and you can add your own alias if you want to type `hippo`. Lanes
 launched by `hippo dispatch` need neither: the wrapper puts its `bin/` on their `PATH`.
+
+**Antigravity CLI** (`agy`) — install from this repository; running the same line again is
+the update:
+
+```
+agy plugin install https://github.com/Dev-Jahn/hippocampus
+```
+
+On Antigravity hippo is the session-start capsule and the skills: a session in a `.hippo/`
+project starts with the status block, and a lane launched with `hippo dispatch --executor agy`
+starts with its directives and report line. Nothing is recorded from an Antigravity main
+session — there is no scribe for its transcripts yet.
 
 Either way, in a project:
 
@@ -157,6 +169,7 @@ hippo directive withdraw <id>
 hippo prior show
 hippo prior distill [--days N]
 hippo dispatch --kind K --scope S [--task T] [--depth N] [--fast] [--] <codex exec args…>
+hippo dispatch --executor agy --kind K --scope S [--task T] [--depth N] -- [-C <dir>] <agy args…> -p "<prompt>"
 # … -- <codex args> resume <session> "…" may omit --kind/--scope/--task/--depth: its lane record's
 hippo dispatch --batch <manifest.yaml> [--dry-run | --entry <id>]  # --entry: the Workflow face's call, never typed
 hippo dispatch --watch <dispatch-id|batch-id> [--for SECONDS]

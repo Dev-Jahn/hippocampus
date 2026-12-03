@@ -57,3 +57,10 @@ models:
   claude-fable-5:   {input: 10.00, cached: 1.00, output: 50.00, legacy: true}
   claude-opus-5:    {input: 5.00, cached: 0.50, output: 25.00, legacy: true}
   claude-opus-4-8:  {input: 5.00, cached: 0.50, output: 25.00, legacy: true}
+  # Google Gemini 4, standard paid tier (flat: no prompt-length tier), checked 2026-12-03 at
+  # https://aistudio.google.com/docs/pricing ; output includes thinking tokens, caching is
+  # implicit only. These price agy lanes (DESIGN §3.6), whose ledger model is the base slug.
+  # Carbon doubled from $2/$10 on 2026-12-01. They are outside the codex ladder (gpt- rows).
+  gemini-4-carbon:   {input: 4.00, cached: 0.20, output: 20.00}
+  gemini-4-neon:     {input: 3.00, cached: 0.15, output: 15.00}
+  gemini-4-hydrogen: {input: 1.50, cached: 0.075, output: 7.50}

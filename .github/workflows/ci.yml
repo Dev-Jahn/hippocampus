@@ -28,10 +28,13 @@ jobs:
             .skills == "./skills/" and
             .hooks == "./hooks/hooks.json"
           ' .codex-plugin/plugin.json >/dev/null
-          # If the two host manifests claim different versions, the two releases drift apart.
+          jq -e '.name == "hippo"' .antigravity-plugin/plugin.json >/dev/null
+          # If the host manifests claim different versions, their releases drift apart.
           a=$(jq -r .version .claude-plugin/plugin.json)
           b=$(jq -r .version .codex-plugin/plugin.json)
-          test "$a" = "$b" || { echo "version drift: claude=$a codex=$b"; exit 1; }
+          c=$(jq -r .version .antigravity-plugin/plugin.json)
+          test "$a" = "$b" && test "$a" = "$c" ||
+            { echo "version drift: claude=$a codex=$b antigravity=$c"; exit 1; }
 
   smoke:
     runs-on: ubuntu-latest

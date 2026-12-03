@@ -9,6 +9,9 @@ NOT-list in `DESIGN.md` §4 — it names what was tried and removed, and why.
 needs a measured reason in `DESIGN.md` §3.4 first; one that fires per tool call or
 prompt also needs its cost on the calls it passes measured (§3.4, §4).
 
+The root `hooks.json` is Antigravity's (`agy` reads plugin hooks from nowhere else, §3.8). Its
+format is not the other hosts' — never merge it with `hooks/hooks.json` or move either.
+
 Clerk output contract (strict JSON, validated like `hippo log`) is defined
 in `clerks/turn-scribe.md` and `clerks/distiller.md`.
 

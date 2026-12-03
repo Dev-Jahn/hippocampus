@@ -305,8 +305,8 @@ optional `src` (`scribe|cli|wrapper|executor`).
   consuming project that had the no-double-record rule but not the roster: of 66 scribe-written
   dispatches, 30 restated a wrapper launch under a fresh id and 6 reused the wrapper's id exactly,
   inflating the PRIORS denominator ~1.4x — a prompt cannot enforce what its inputs do not contain.
-- The **executor** is the agent that did the work (`codex`, `claude`, `fork`, `subagent`,
-  `workflow` — `claude` being another Claude Code session: a peer machine, a headless run started
+- The **executor** is the agent that did the work (`codex`, `agy`, `claude`, `fork`, `subagent`,
+  `workflow` — `agy` being the Antigravity CLI as `hippo dispatch --executor agy` runs it (§3.6), `claude` being another Claude Code session: a peer machine, a headless run started
   by hand), not how it was launched: a codex run started in the background is still `codex`,
   and splitting it by launch mechanism scatters the sample the priors depend on. Work with no
   agent — a command main simply ran — is not a delegation and gets no dispatch event. `effort` is
@@ -485,6 +485,29 @@ an agent's own (PreCompact, below).
   none after its compaction either. Re-measured the same way: 6 of 6 SessionStart(compact) of a
   worktree agent paging a file put the slice into its own transcript, none of its 6 summaries
   carried a deltas section, and its answer quoted the never-push line.
+  **On Antigravity** (measured 2026-12-03, agy 1.5.22) this same hook is registered a third
+  time, not a fifth hook: the root `hooks.json` — the only place agy reads plugin hooks from,
+  in its own format (§3.8) — runs `bash ./hooks/session_start.sh agy`. The reason is the one
+  already measured for a codex lane: an agy lane (§3.6) started with `HIPPO_DISPATCH`,
+  `HIPPO_DEPTH`, `HIPPO_DIR` and `hippo` on its `PATH` but no directives, no report line and no
+  re-delegation clause, so executor-audience directives had to be copied into its brief — the
+  hand-copying the capsule exists to end. With the plugin installed in agy, a lane asked to
+  quote its system message returned the executor capsule line for line (the executor directive,
+  `· report:`, `· depth 0:`, `· discipline:`), a headless session in a `.hippo/` project returned
+  main's, and with the plugin uninstalled the same lane answered that it had none and ran as
+  before. The script's rules are untouched — project walk, lane gate, khala-parent exception,
+  the CLI call — and the argument only picks the envelope: `{"injectSteps": [{"systemMessage":
+  {"systemMessage": "…"}}]}`. The inner object is required: a step written `{"systemMessage":
+  "…"}` fails agy's parse (`failed to unmarshal result … via protojson`, in
+  `~/.gemini/antigravity-cli/cli.log`) and the hook's output is dropped while the session goes
+  on — the silent loss codex 0.146 produced with bare text. The host is named by its own
+  registration, never guessed from stdin. Cost on the four conditions: it fires once per
+  conversation (measured in headless `agy -p`); outside a project and a lane it exits in 20 ms
+  having started no CLI; in a project it took 0.65 s, the CLI's start. agy fires it for a new
+  conversation only — not on `--conversation` (a resume fired Stop alone; the first turn's
+  injected step is still in the conversation) — and has no compaction event among its six, so
+  the re-injection after a compaction that makes the capsule a context keeper on the other two
+  hosts does not exist there. Stop is not registered on agy (§5).
 - **SubagentStart** (Claude Code; matcher `*`): `hooks/subagent_start.sh` → silent exit 0 with no
   `.hippo/`, for agent type `fork` (it already carries main's context, capsule included) and for
   `hippo:lane` (it only watches a codex lane, whose capsule comes from codex's own SessionStart);
@@ -1043,8 +1066,8 @@ codex rejects the unknown `modules` key and would drop that whole file.
    verdict that *disagrees* is still dumped, with both results named (6b).
 6b. **Seven extra rules, on the clerk's output only.** A scribe `usage` is rejected — the
    wrapper observed the cost and was there when the lane ran. A scribe `dispatch` is rejected when its
-   executor is `codex`, or when either closed slot of `exec` is outside its vocabulary
-   (`codex|claude|fork|subagent|workflow` / `low|medium|high|xhigh|max|ultra|inherit`), or
+   executor is `codex` or `agy` (the wrapper's own launches), or when either closed slot of `exec` is outside its vocabulary
+   (`agy|codex|claude|fork|subagent|workflow` / `low|medium|high|xhigh|max|ultra|inherit`), or
    when it pairs `claude` with a `gpt-*` model — a pair that cannot exist (1.18.0). Measured
    (steno, 1.17.1): 17 `claude/gpt-6.1-sol/high` rows under coined ids, each the clerk's reading
    of a `hippo:lane` relay. 3c skips a relay (NATIVE_SKIP) and the restatement rule below covers
@@ -1235,6 +1258,8 @@ passes through untouched. 1.10.0–1.11.0 read stdout instead, saw no session id
 silently recorded nothing — the stub test had encoded the wrong stream; fixed in 1.11.1. It does not record an
 outcome — the acceptance judgment belongs to main (through the CLI directly) or to the scribe
 (by inference); what the lane itself records under that id is a claim, never the verdict.
+`--executor agy` runs the lane on the Antigravity CLI instead; this section describes the codex
+lane, and "The agy executor" below lists every point where an agy lane differs.
 
 **A lane's environment and its khala name.** Every lane — single, batch, a printed resume —
 runs without the variables of the Claude Code session that launched it: every `CLAUDE_CODE_*`
@@ -1676,6 +1701,121 @@ wrapper reads no report and decides nothing about the work — it asks again a s
 line that says so, and every attempt stays visible on the record and the stream; the triage
 and the verdict come once, over the lane as it finally ended.
 
+**The agy executor** (measured 2026-12-03, agy 1.5.22, macOS). `hippo dispatch --executor agy
+… -- <agy args>` runs the lane on Google's Antigravity CLI (`agy`) instead of codex; the flag
+mirrors the manifest's `executor` key, `codex` is the default, and any other value is a usage
+error naming the two. Everything after `--` is then agy's grammar. The executor's name on the
+exec axis is `agy` — the agent that did the work; it also serves non-Gemini models — so the
+label is `agy/<model>/<effort>`: `--model` and `--effort` as given; agy lists its models with
+the effort in the slug (`agy models`: `gemini-4-hydrogen-low`) and also takes the base slug
+with `--effort low|medium|high|xhigh|max`, so a trailing `-<effort>` that is one of those five
+is split into the effort slot and the ledger model is the base slug, the one `prices.yaml`
+carries; with neither, the slot is `unset`, as for codex — agy reports no default. One seam
+holds what the two executors answer differently (`LANE_EXECUTORS`: an adapter each — the label,
+the session a resume names, the prompt, the working directory, the resume arguments, the child
+process — and the `Lane` that reads its stream); the record, the compact stream, `--watch`, the
+kill trap, the fan-out breaker, the khala name, the `HIPPO_*` variables, `PATH` and triage are
+the same code for both. What was measured, and each difference from a codex lane:
+
+- **The stream.** `agy -p '<prompt>' --output-format stream-json` prints one JSON event a line
+  on stdout: `init` (`conversation_id`, `init.model` — the slug as given, absent on a resume —
+  `init.cwd`), `step_update` (`step_index`, `state` ACTIVE|DONE, `step_type`
+  user_input|agent_response|tool|system_message; a tool carries `tool_name` and `tool_info`
+  with `parameters` and, at DONE, `output`; an agent message arrives as many small
+  `text_delta` events; a finished model call carries `usage`) and a last `result` (`status`
+  SUCCESS|ERROR, `response`, `error`, `usage`). stderr was empty on every successful run. So
+  for agy the wrapper reads *stdout* (and stderr with it, line by line into the same raw log,
+  `<id>.log`), and adds `--output-format stream-json` itself: a caller's `--output-format`,
+  `--input-format`, `-i` or `--prompt-interactive` is refused before anything starts, never
+  overridden. stdin is closed as for codex, though agy did not block on an open one (7.1s to
+  rc 0 with a pipe held open).
+- **The report is extracted, not passed through.** codex's stdout is the agent's own output
+  and passes byte for byte; agy's stdout is the event stream, so the wrapper writes the
+  `result` event's `response` to its own stdout and to `<id>.out` when the run ends. An ERROR
+  result is no report: its `error` goes on the compact stream (`error: …`) and the lane has
+  none (`report: none`). The judge reads that same `response`.
+- **The prompt.** The caller writes it in `-p` / `--print` / `--prompt`, exactly one. A
+  prompt opening with dashes, given as `-p`'s next argument, failed in agy as "bad flag
+  syntax"; `--print=<prompt>` took a prompt opening with `---` frontmatter, so the wrapper re-emits every prompt in that form. A bare word among the
+  arguments is refused: agy would read it as the end of its flags.
+- **The working directory.** agy has no flag for it — it works in the process's cwd
+  (`init.cwd`), and `--add-dir` only adds directories. A leading `-C <dir>` in the agy
+  arguments is therefore the wrapper's: taken off, and made the child's cwd. The lane agent's
+  rule (the directory goes in `-C <dir>` inside the command), the triage's `git status` and the
+  resume line hold for both executors. Anywhere but first, `-C` is refused.
+- **No confinement.** With `--sandbox` on, a `touch` outside the cwd and `curl
+  https://example.com` both succeeded. There is no "writable only here" mode: the worktree is
+  the only isolation, as for a codex lane under `--dangerously-bypass-approvals-and-sandbox`.
+- **The capsule comes from the plugin installed in agy** (§3.8), as a codex lane's comes from
+  the plugin installed in codex. The wrapper gives every agy lane `HIPPO_DISPATCH`,
+  `HIPPO_DEPTH`, `HIPPO_DIR` and `hippo` first on `PATH` — its `hippo` writes arrive as
+  `src=executor` claims — and agy hands that environment to its SessionStart hook unchanged
+  (measured), so the hook injects the executor capsule: the directives addressed to executors,
+  the report line, the re-delegation clause. Where the plugin is not installed nothing is
+  injected and nothing else changes (measured with it uninstalled: the lane ran and reported
+  as before), and the brief must then carry what the lane needs (dispatch skill §2a). The
+  wrapper does not check which case it is in. A resumed conversation is not injected again —
+  agy fires SessionStart for a new conversation only — but the first turn's capsule is still in
+  it. agy also appends the installed plugin's `bin/` to the `PATH` of the commands its model
+  runs, last; the wrapper's entry is first, so a lane's `hippo` is the one that launched it.
+- **The compact stream and the rows** keep their shape: `started: <model> · session
+  <conversation id>` from `init`, `exec: <CommandLine>` for a `run_command` tool (counted in
+  `cmds`), `<tool_name>: <parameters>` for any other tool (`write_file: <path>`), `said:` once
+  per agent message, from the deltas joined — never a line per delta — and `error:` for an
+  ERROR result or, when agy died before any event, its first stderr line. `.events.jsonl` gets
+  the rows `LaneItems` defined — `exec`/`done` per tool (`rc` from the output's `Command
+  exited with code N`, measured for 0 and 3; `out` what follows `Command output:`; no `rc`
+  for a tool that is not a command), `said`, `end` — so `hooks/lane.ts` draws an agy lane
+  unchanged; a tool that is not a command is drawn as a command row whose text is `<tool_name>
+  <parameters>`. The agent row's first word comes from the record's `exec` (`agy · <scope> ·
+  …`, `hooks/lane_row.ts`).
+- **The record** keeps the field names codex lanes wrote first, because every reader —
+  `--watch`, the mod, the resume lookups — already reads them and week-old records must still
+  read: `codex_session` holds the conversation id and `codex_args` the arguments a resume
+  starts from; the record's `exec` (`agy/…`) says whose they are, and a record with any other
+  first slot is codex's.
+- **Usage.** agy's `input_tokens` leave cache reads out (`cache_read_tokens` beside them;
+  `total_tokens` = input + output), and `output_tokens` already hold the thinking tokens
+  (a reply of `ok`: output 24, thinking 22). The `result` event's usage counts the whole
+  conversation — 19,454 input on a resume whose own call spent 9,591 after a first turn of
+  9,863 — while each finished model call carries its own, and on a fresh run they add up to
+  the result exactly (9,890 + 2,466 = 12,356). So `ev:usage` is the sum of this run's calls:
+  `tin` = input + cache reads, `tcached` = cache reads, `tout` = output (thinking once),
+  `tokens` = `tin` + `tout`, `model` = the base slug. A resume is billed its own turn only and
+  a killed lane what its finished calls spent; a run with no finished call has no row. The
+  gemini rows of `prices.yaml` price it; a model with no row (an orchestrator slug) shows
+  unpriced. The fan-out breaker reserves an unlisted model at the sheet's most expensive tier,
+  as for any other.
+- **Resume.** `agy --conversation <id> -p '<prompt>'` (aliases `-r`, `--resume`) continues a
+  conversation with its context; `-c`/`--continue` takes the most recent and names none. The
+  `resume:` line is `hippo dispatch --executor agy --kind … --scope '… (resumed)' -- -C <dir>
+  <the lane's own options> --conversation <id> -p "<continuation>"`, printed for the same
+  lanes as a codex one, and a resume typed by hand takes kind, scope, task, depth, model and
+  effort from the newest agy lane record of that conversation, as a codex resume does from
+  its session's. A conversation id is only ever looked up among agy lanes.
+- **One attempt.** The capacity auto-resume above is codex-only: no agy capacity or quota
+  failure has been observed, and a guessed signature would resume failures a resume repeats.
+  An agy lane's `attempts` has one entry.
+- **The kill trap.** SIGTERM to agy's process group mid-command: agy printed an ERROR
+  `result` (`error: interrupted`, with the usage so far), `error: interrupted` on stderr, and
+  exited 1 in 0.45s; the lane is recorded killed, with that rc and usage. agy runs each
+  command in a process group of its own, so the wrapper's signal reaches agy and not the
+  command — agy ended the command itself in that measurement; a command outliving an agy that
+  was SIGKILLed after the 5s grace is not reached by the wrapper's final group kill.
+- **Errors.** A bad model, an unknown conversation or a `--model …-low` with a different
+  `--effort` end rc 1 with an ERROR `result` on stdout and the same text as `error: …` on
+  stderr; the last is also refused by the wrapper before the launch. Triage reads, in place of
+  a stderr tail, agy's stderr lines, each finished tool with the end of its output and an
+  ERROR result's text — never the JSON.
+- **khala.** The lane gets its name and parent in its environment as any lane does;
+  `.khala-codex-session` is khala-codex's and is not written for an agy lane.
+- **Batch.** `executor: agy` in a manifest launches `agy --model <model> --effort <effort>
+  <args> --print=<prompt>` in the entry's `cwd`; `<id>.out` is the extracted report and
+  `<id>.err` the raw event stream. The plan's ladder is codex's (the gpt rows): an agy entry
+  gets no suggestion, so its `model` is required even where the judge would route a codex
+  entry, and what a single launch would refuse is a manifest problem. `--fast` is codex's
+  service tier and is refused with `--executor agy`.
+
 **Batch** (1.12.0). One launch per call was the right shape until the batches were not: a
 measured 222-lane "fleet" cost $2 to run, while the orchestrator model driving its launch/harvest
 loop cost ~$13 in turn-loop context re-feeds — the ceremony around the lanes cost six times the
@@ -1688,7 +1828,7 @@ batch's already-made routing and expires with the batch. Each entry launches thr
 exec`, stamped with `HIPPO_DISPATCH`/`HIPPO_DEPTH` and recorded as `ev:dispatch` + `ev:usage`
 exactly like a single dispatch — the §3.2 schema is unchanged, and usage rides the same stderr
 banner and footer this section already reads. The manifest keeps its `executor` key with
-`codex` the one valid value; the `claude -p` adapter beside it was retired in 1.15.0 (§4), and a
+`codex` and, since the agy executor above, `agy` as its valid values; the `claude -p` adapter beside it was retired in 1.15.0 (§4), and a
 manifest that still names it fails with one line saying what replaced it.
 
 A journal beside the manifest records every launch and exit, and since 1.14.0 the journal — not
@@ -2027,19 +2167,20 @@ the sheet, and shipping 300 JSONL lines only offers something to recompute from,
   its Agent form and `--batch`, whose two faces in Claude Code — a Workflow of relays, one per
   lane, or one relay for the whole batch — it names with their price (1.16.0).
 
-### 3.8 Hosts (Claude Code · Codex CLI)
+### 3.8 Hosts (Claude Code · Codex CLI · Antigravity)
 
-The same repo is a plugin for both hosts. Three of the four layers (CLI, clerk, skill) were always
+The same repo is a plugin for three hosts. Three of the four layers (CLI, clerk, skill) were always
 host-agnostic and only the hooks were host-bound — and that wall came down when codex grew a hook
-engine (measured on 0.144.6).
+engine (measured on 0.144.6). Antigravity (`agy`) is the third host and a partial one: the
+capsule and the skills, no scribe (below, §5).
 
-| | Claude Code | Codex CLI |
-|---|---|---|
-| Manifest | `.claude-plugin/plugin.json` | `.codex-plugin/plugin.json` (names the `skills` and `hooks` paths) |
-| Hooks | `hooks/hooks.json` (the default) plus `hooks/claude-hooks.json`, named by the manifest — all four, and the lane-row hooks module (§3.4) | `hooks/hooks.json`, named by the manifest — SessionStart and Stop, **the same file**; event keys (PascalCase), matcher, stdin payload fields and the SessionStart `hookSpecificOutput.additionalContext` envelope are all identical (codex ≥0.146 rejects bare text, §3.4) |
-| Plugin `bin/` | added to PATH automatically | **not added** → a skill resolves `bin/hippo` relative to its own SKILL.md; a dispatched lane gets it from the wrapper (§3.6) |
-| Transcript | Claude JSONL | codex rollout JSONL — `digest_lite.py` detects the format from the first lines and reduces both to the same line vocabulary |
-| Agent panel | `agents/lane.md` (`hippo:lane`) + the `hooks/lane_row.ts` mod drawing its row (§3.6; a build without `AgentRow`, before 2.1.323–2.1.327, draws the default row); a batch is a Workflow of relays (`--dry-run` writes it, each entry `--entry <id>`, polled each minute) or one relay row (`batch:<bid>`) | none — a lane or a batch launches through plain Bash, and `hippo dispatch --watch` works the same on a lane's or a batch's id |
+| | Claude Code | Codex CLI | Antigravity (agy) |
+|---|---|---|---|
+| Manifest | `.claude-plugin/plugin.json` | `.codex-plugin/plugin.json` (names the `skills` and `hooks` paths) | `.antigravity-plugin/plugin.json` (a closed schema; it names no paths — agy finds `skills/`, `agents/` and the root `hooks.json` by itself) |
+| Hooks | `hooks/hooks.json` (the default) plus `hooks/claude-hooks.json`, named by the manifest — all four, and the lane-row hooks module (§3.4) | `hooks/hooks.json`, named by the manifest — SessionStart and Stop, **the same file**; event keys (PascalCase), matcher, stdin payload fields and the SessionStart `hookSpecificOutput.additionalContext` envelope are all identical (codex ≥0.146 rejects bare text, §3.4) | the **root `hooks.json`**, a different format (named groups → events → handlers) — SessionStart alone, the same script with `agy` as its argument; stdin is camelCase, the envelope is `injectSteps` (§3.4) |
+| Plugin `bin/` | added to PATH automatically | **not added** → a skill resolves `bin/hippo` relative to its own SKILL.md; a dispatched lane gets it from the wrapper (§3.6) | appended to the PATH of the commands the model runs (measured, undocumented); not on a hook's PATH, so the hook calls `bin/hippo` by its own location |
+| Transcript | Claude JSONL | codex rollout JSONL — `digest_lite.py` detects the format from the first lines and reduces both to the same line vocabulary | a step JSONL of its own; nothing reads it (§5) |
+| Agent panel | `agents/lane.md` (`hippo:lane`) + the `hooks/lane_row.ts` mod drawing its row (§3.6; a build without `AgentRow`, before 2.1.323–2.1.327, draws the default row); a batch is a Workflow of relays (`--dry-run` writes it, each entry `--entry <id>`, polled each minute) or one relay row (`batch:<bid>`) | none — a lane or a batch launches through plain Bash, and `hippo dispatch --watch` works the same on a lane's or a batch's id | none, as for codex; `agents/lane.md` is skipped by agy's loader (below) |
 
 Constraints specific to codex (0.144.6):
 
@@ -2055,7 +2196,60 @@ Constraints specific to codex (0.144.6):
 - The project `.codex/` layer loads **only in a trusted project** (plugin hooks are unaffected).
 - `"async": true` parses but is **skipped** — a Stop hook earns its non-blocking behavior by
   detaching itself (our `stop.sh` already does, with setsid and all three streams closed).
-- The `version` in the two manifests must match (a test enforces it).
+- The `version` in the three manifests must match (a test, CI and `release.sh` each check it).
+
+Antigravity, every fact measured on agy 1.5.22, macOS, 2026-12-03:
+
+- **Install.** `agy plugin install <dir | https://github.com/<owner>/<repo> | name[@marketplace]>`
+  puts the plugin in `~/.gemini/config/plugins/<name>/`. A directory is **copied whole** — the
+  working tree arrived with `.git`, `.hippo/`, `tests/` and `.DS_Store`, 23 MB. A repository URL
+  is a shallow `git clone` of its default branch (`main`, hippo's release branch — the shipped
+  allowlist and nothing else), `.git` kept; `…/tree/<branch>` takes another branch (a missing
+  one fails in `git clone`), so `…/tree/dev` installs the development tree. There is no update
+  command: installing again replaces the directory ("replaced existing installation"), and
+  that is the update. `agy plugin uninstall hippo` removes it.
+- **The manifest is what stops a conversion.** A repository with `.claude-plugin/` and no agy
+  manifest is not refused: `agy plugin install` converts it (`Source: claude-code`), writing a
+  root `plugin.json` and a root `hooks.json` from `hooks/hooks.json` — for 1.20.2's `main` that
+  was SessionStart *and Stop*, each `bash "./hooks/<script>.sh"` — and reporting the lane agent
+  installed. With `.antigravity-plugin/plugin.json` (it wins over a root `plugin.json`) the
+  plugin loads as written (`Source: antigravity`): 3 skills, 1 hook, no agent.
+- **Hooks are read only from the root `hooks.json`**; `agy plugin validate` says of
+  `hooks/hooks.json` "never loaded". Neither other host reads the root file: Claude Code
+  2.1.335 builds a plugin's hooks path as `hooks/hooks.json` plus what the manifest names
+  (its loader, and `claude plugin validate .` printed the same report with and without the
+  root file and `.antigravity-plugin/`), and codex 0.173.0 reads the path its manifest names,
+  `hooks/hooks.json` by default — its bare `hooks.json` is the one in a config folder
+  (`~/.codex/`, `.codex/`). The two files never merge: agy's has no `hooks` key and the other
+  hosts' has no named groups.
+- **The hook process** runs with the plugin root as its working directory and the launching
+  process's environment unchanged (`HIPPO_DISPATCH`, `HIPPO_DIR`, `PATH` all arrived), plus
+  `PLUGIN_ROOT`, `PLUGIN_DATA` and `ANTIGRAVITY_CONVERSATION_ID`. The command is written
+  relative (`./hooks/…`) as agy's docs ask. stdin is one JSON object: `hookEventName`,
+  `conversationId`, `rootConversationId`, `cwd` (the session's, not the hook's),
+  `workspacePaths`, `transcriptPath`, `artifactDirectoryPath`, `modelName`, `lastUserInput`.
+  `cwd` is the one key the script reads, and it has the name the other hosts use.
+- **SessionStart** fires once for a new conversation, before the first model call — measured in
+  headless `agy -p`, which is how a lane runs; the interactive TUI was not driven — and not on
+  `--conversation`. Its stdout is `{"injectSteps": [...]}`;
+  the injected text reaches the model as a system message (it quoted a marker back) and is a
+  `SYSTEM_MESSAGE` step in the transcript. Output agy cannot parse is logged and ignored
+  (measured, §3.4), as its docs say of a non-zero exit. No trust step: an installed plugin's hooks run.
+- **Skills** load from `skills/<name>/SKILL.md`: all three (`checkup`, `dispatch`, `hippo`),
+  the largest 16 KB and 237 lines against agy's 24,000-byte body limit. The manifest can add
+  skill directories, not leave one out.
+- **`agents/lane.md` stays out.** It is Claude Code's relay, with Claude Code's tool names, and
+  agy's docs warn that an unknown tool name can hang a subagent. agy skips it twice over:
+  `tools: Bash, mcp__hippo__codex` does not parse as its list of strings, and with that written
+  as a list `model: haiku` is refused as a model tier (both measured: 0 agents installed, `agy
+  agents` lists none). The manifest has no field that leaves an agent out, so nothing else
+  holds it back, and the price is one line in `agy plugin validate`. A test pins that at least
+  one of the two stays true.
+- **`agy plugin validate --strict --json`** on this repo: an *error* for `agents/lane.md` (the
+  skip above — accepted, it is the wanted outcome, and install exits 0 with it), a *warning*
+  that `hooks/hooks.json` is never loaded (accepted: it is the other hosts' file and cannot
+  move, §3.4) and a *note* that there is no logo (accepted: the logos are not shipped). So
+  `validate` exits non-zero on this repo by design.
 
 ### 3.9 The judge (Jev)
 
@@ -2146,6 +2340,27 @@ describes "no" confuses it), state pre-filtered by code, and every threshold eva
   before delegating) into the dispatch skill.
 - Let delegated executors read and write the same `.hippo/` main does, so a brief carries the work
   and not the whole context — drafted in full in §9.
+- Antigravity as a *main* host — the scribe. Not built: on agy hippo injects the capsule and
+  offers the skills, and records nothing from an agy main session (an agy lane is recorded by
+  the wrapper, as any lane). Measured on agy 1.5.22 (2026-12-03): Stop fires at the end of
+  each turn, in headless `-p` too, with `conversationId`, `cwd`, `transcriptPath`,
+  `terminationReason` (`NO_TOOL_CALL`), `fullyIdle`, `continuationActive` and `executionNum`
+  on stdin, and it inherits the environment, so the `HIPPO_DISPATCH` and `HIPPO_CLERK` gates
+  would work as they are. `transcriptPath` is
+  `~/.gemini/antigravity-cli/brain/<conversationId>/.system_generated/logs/transcript_full.jsonl`
+  (a `transcript.jsonl` beside it was byte-identical in every run seen): one step a line with
+  `step_index`, `source` (`USER_EXPLICIT`, `MODEL`, `SYSTEM`, `SYSTEM_SDK`), `type`
+  (`USER_INPUT`, `PLANNER_RESPONSE`, `GENERIC`, `SYSTEM_MESSAGE`), `status`, `created_at` and
+  `content`; a `PLANNER_RESPONSE` adds `model`, `input_tokens`, `cache_read_tokens`,
+  `output_tokens` and `tool_calls`; a tool's result is a `MODEL`/`GENERIC` step of plain text
+  (`Command exited with code 0. … Command output: …`); the user's words sit inside
+  `<USER_REQUEST>…</USER_REQUEST>`, followed by metadata blocks. What it would take: a third
+  format in `digest_lite.py` (strip the wrappers, map steps onto the line vocabulary), a Stop
+  entry in the root `hooks.json` with `stop.sh` reading the camelCase keys, a measured answer
+  to what agy does with a Stop hook's empty stdout, how its subagents (`invoke_subagent`)
+  appear in that file before any native-run row is written, and a decision on the clerk's
+  backend for a user who has agy alone. Twelve transcripts were read, all of one or two turns:
+  too few to build a reader on.
 
 ## 6. The capsule (in full — anything larger is a regression)
 

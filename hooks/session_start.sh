@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # hippo SessionStart hook: the capsule (§6), at startup, resume, clear and after a compaction.
 # With no .hippo/, only a lane with a hippo-assigned khala parent receives context.
+# Antigravity's registration (the root hooks.json) passes `agy` as $1: the same rules and the
+# same capsule, in that host's envelope (§3.8).
 set -u
+host="${1:-}"
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 cwd="$(json_get cwd)"
@@ -21,4 +24,4 @@ fi
 # and an agent's own compaction, which fires this hook as main's, gets its SubagentStart slice.
 capsule="$(inject "$moment" "$cwd")"
 [ -n "$capsule" ] || exit 0
-context_json SessionStart "$capsule"
+context_json SessionStart "$capsule" "$host"

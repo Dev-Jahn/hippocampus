@@ -113,21 +113,31 @@ inject() {
     "$plugin_root/bin/hippo" status --inject 2>/dev/null)
 }
 
-# context_json <event> <text>  -> the hookSpecificOutput envelope. It ships as JSON, not bare
-# text: codex 0.146 parses SessionStart stdout strictly as JSON and rejects anything else
-# ("hook returned invalid session start JSON output" — 0.144 accepted the bare text, so this broke
-# on a host upgrade, not on a hippo change), and Claude Code injects SubagentStart context only
-# from this envelope (plain text is dropped, measured on 2.1.281). One shape serves both hosts —
-# branching on the host would be a guess that drifts the moment either contract moves.
+# context_json <event> <text> [host]  -> the host's envelope for injected context. It ships as
+# JSON, not bare text: codex 0.146 parses SessionStart stdout strictly as JSON and rejects
+# anything else ("hook returned invalid session start JSON output" — 0.144 accepted the bare
+# text, so this broke on a host upgrade, not on a hippo change), and Claude Code injects
+# SubagentStart context only from this envelope (plain text is dropped, measured on 2.1.281).
+# One shape, hookSpecificOutput, serves those two hosts — telling them apart would be a guess
+# that drifts the moment either contract moves. Antigravity is not guessed: its own registration
+# (the root hooks.json, §3.8) passes `agy`, and its SessionStart reads injectSteps, where a
+# systemMessage step is an object holding the text (a bare string there fails to parse and the
+# hook's output is dropped, measured on agy 1.5.22).
 context_json() {
   if [ "$HAVE_JQ" = "1" ]; then
-    jq -n --arg e "$1" --arg c "$2" \
-      '{hookSpecificOutput: {hookEventName: $e, additionalContext: $c}}'
+    if [ "${3:-}" = agy ]; then
+      jq -n --arg c "$2" '{injectSteps: [{systemMessage: {systemMessage: $c}}]}'
+    else
+      jq -n --arg e "$1" --arg c "$2" \
+        '{hookSpecificOutput: {hookEventName: $e, additionalContext: $c}}'
+    fi
   else
     printf '%s' "$2" | python3 -c '
 import json, sys
-print(json.dumps({"hookSpecificOutput": {
-    "hookEventName": sys.argv[1], "additionalContext": sys.stdin.read()}}))
-' "$1"
+text = sys.stdin.read()
+print(json.dumps(
+    {"injectSteps": [{"systemMessage": {"systemMessage": text}}]} if sys.argv[2] == "agy"
+    else {"hookSpecificOutput": {"hookEventName": sys.argv[1], "additionalContext": text}}))
+' "$1" "${3:-}"
   fi
 }

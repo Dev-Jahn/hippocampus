@@ -37,6 +37,7 @@ hippo directive withdraw <id>
 hippo prior show
 hippo prior distill [--days N]
 hippo dispatch --kind K --scope S [--task T] [--depth N] [--fast] [--] <codex exec args…>
+hippo dispatch --executor agy --kind K --scope S [--task T] [--depth N] -- [-C <dir>] <agy args…> -p "<prompt>"
 # … -- <codex args> resume <session> "…" may omit --kind/--scope/--task/--depth: its lane record's
 hippo dispatch --batch <manifest.yaml> [--dry-run | --entry <id>]  # --entry: the Workflow face's call, never typed
 hippo dispatch --watch <dispatch-id|batch-id> [--for SECONDS]
@@ -76,5 +77,6 @@ hippo dispatch --watch <dispatch-id|batch-id> [--for SECONDS]
 - The dispatch wrapper records the launch, the lane's usage and its triage.
 - Recording through the CLI only raises certainty; nothing breaks if you skip a record.
 
-In Claude Code, and in any lane `hippo dispatch` launched, `hippo` is on PATH. **In a Codex main
-session it is not** — resolve `../../bin/hippo` relative to this SKILL.md into an absolute path.
+In Claude Code and Antigravity, and in any lane `hippo dispatch` launched, `hippo` is on PATH.
+**In a Codex main session it is not** — resolve `../../bin/hippo` relative to this SKILL.md
+into an absolute path.

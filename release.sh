@@ -8,6 +8,12 @@ cd "$(git rev-parse --show-toplevel)"
 [ -z "$(git status --porcelain)" ] || { echo "working tree dirty — commit before releasing" >&2; exit 1; }
 src=$(git rev-parse HEAD)
 ver=$(jq -r .version .claude-plugin/plugin.json)
+# One number for the three hosts: each reads its own manifest, so a manifest left behind is a
+# host whose users never see this release.
+for m in .codex-plugin .antigravity-plugin; do
+  [ "$(jq -r .version "$m/plugin.json")" = "$ver" ] ||
+    { echo "version drift: $m/plugin.json is not $ver" >&2; exit 1; }
+done
 
 echo "== gate: tests =="
 tests/run.sh
@@ -19,6 +25,7 @@ echo "== prices.yaml: $(grep '^as_of:' prices.yaml) — refresh from the vendor 
 # Only what an installed plugin needs (dev-only excluded: tests/ DESIGN.md CLAUDE.md .claude/ ci.yml).
 # The README logos live in .github/assets/ — absent here, so they never reach the distribution.
 SHIP=(
+  .antigravity-plugin
   .claude-plugin
   .codex-plugin
   .github/workflows/sync-marketplace.yml
@@ -31,6 +38,7 @@ SHIP=(
   cli
   clerks
   hooks
+  hooks.json
   prices.yaml
   scripts
   skills

@@ -1,7 +1,7 @@
 import type { AgentInfo, EngineInterface as Engine, On } from 'claude-code'
 
 // The agent-panel row of each hippo:lane agent (DESIGN §3.6 "The row"): its codex lane's
-// progress — `codex · <scope> · <elapsed> · <cmds> cmds · <last event>` — or, for an agent
+// progress — `codex · <scope> · <elapsed> · <cmds> cmds · <last event>` (`agy · …` for an agy lane) — or, for an agent
 // relaying a whole batch, the batch's — `codex batch · <stem> · <elapsed> · <r> running ·
 // <d>/<t> done · <f> failed · last: <scope>: <event>`.
 //
@@ -86,7 +86,8 @@ export async function batchRow(rec: Rec, io: Io): Promise<string> {
 
 export async function laneRow(rec: Rec, io: Io): Promise<string> {
   if ('manifest' in rec) return batchRow(rec, io)
-  const head = `codex · ${rec.scope}`
+  // The executor is the first slot of the record's `exec` (`agy/…` for an agy lane).
+  const head = `${String(rec.exec ?? '').startsWith('agy/') ? 'agy' : 'codex'} · ${rec.scope}`
   const cmds = `${rec.cmds ?? 0} cmds`
   const last = rec.last || 'no event yet'
   const took = elapsed(secondsSince(rec.started, rec.ended || rec.last_at, io.now))

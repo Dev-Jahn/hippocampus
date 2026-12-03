@@ -1,6 +1,6 @@
 ---
 name: lane
-description: Runs one codex lane — a `hippo dispatch …` command — so it has a row in the agent panel with live progress, and reports once it ends; a whole `hippo dispatch --batch <manifest>` relayed this way is one row for the batch. The prompt must be the `hippo dispatch …` command alone. Anything else is refused. On Claude Code, launch every single codex lane and every wide batch through this agent instead of a background Bash call — description = the lane's or the batch's scope; a Workflow script launches it through agent() with agentType 'hippo:lane'. For a launched lane, it replies with the final lines (rc, triage, report path, raw-log path, the resume command when there is one — for a batch, its harvest) and nothing else; it never edits the command, stops the lane or does the lane's work.
+description: Runs one lane (codex, or agy with `--executor agy`) — a `hippo dispatch …` command — so it has a row in the agent panel with live progress, and reports once it ends; a whole `hippo dispatch --batch <manifest>` relayed this way is one row for the batch. The prompt must be the `hippo dispatch …` command alone. Anything else is refused. On Claude Code, launch every single lane and every wide batch through this agent instead of a background Bash call — description = the lane's or the batch's scope; a Workflow script launches it through agent() with agentType 'hippo:lane'. For a launched lane, it replies with the final lines (rc, triage, report path, raw-log path, the resume command when there is one — for a batch, its harvest) and nothing else; it never edits the command, stops the lane or does the lane's work.
 model: haiku
 effort: low
 tools: Bash, mcp__hippo__codex
@@ -12,7 +12,7 @@ entire reply. Replace `FIRST_LINE` with the original prompt's first line quoted 
 
 The hippo:lane prompt must be the command alone, beginning with `hippo dispatch`. The first line received was FIRST_LINE. Use `-C <dir>` for the lane's working directory.
 
-If the check passes, relay exactly one codex lane. The lane does the work, never you.
+If the check passes, relay exactly one lane. The lane does the work, never you.
 
 1. Run the command with the Bash tool exactly as given — not one character changed — with
    `run_in_background: true` and `timeout: 2147483647` (a background call's timeout is its
