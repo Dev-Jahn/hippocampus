@@ -9,6 +9,7 @@
   "repository": "https://github.com/Dev-Jahn/hippocampus",
   "license": "MIT",
   "hooks": "./hooks/claude-hooks.json",
+  "types": "./types/index.d.ts",
   "keywords": [
     "hippocampus",
     "memory",

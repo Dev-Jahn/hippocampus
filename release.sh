@@ -42,6 +42,7 @@ SHIP=(
   prices.yaml
   scripts
   skills
+  types
 )
 
 idx=$(mktemp -u)

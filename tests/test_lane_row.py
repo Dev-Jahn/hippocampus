@@ -2,8 +2,8 @@
 `claude plugin test` runs both TypeScript suites against a fake engine with no model or network.
 
 The kit runs every `*.test.ts` under the folder it is given, and a checkout's `.claude/worktrees/`
-may hold other branches' tests, so it runs on a copy of just the manifest, the hooks and this
-two test files."""
+may hold other branches' tests, so it runs on a copy of just the manifest, the hooks, the state
+contract and this two test files."""
 import shutil
 import subprocess
 
@@ -20,6 +20,7 @@ def test_the_lane_modules_pass_their_kit_tests(tmp_path):
     shutil.copytree(REPO_ROOT / ".claude-plugin", plugin / ".claude-plugin",
                     ignore=shutil.ignore_patterns("types"))
     shutil.copytree(REPO_ROOT / "hooks", plugin / "hooks")
+    shutil.copytree(REPO_ROOT / "types", plugin / "types")  # the `$.state` contract the manifest names
     (plugin / "tests").mkdir()
     for name in ("lane_row.test.ts", "lane.test.ts"):
         shutil.copy(REPO_ROOT / "tests" / name, plugin / "tests")

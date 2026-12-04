@@ -93,6 +93,7 @@ Judge guardrails (invariant):
 ```
 runtime (thin):   bin/hippo (shim) + cli/hippo_cli.py + 4 hooks (2 on Codex) + scripts/{clerk_run,digest_lite,dispatch}
                   + hooks/lane.ts (a mod: model-less relay and the lane row in Claude Code's agent panel)
+                  + types/index.d.ts (that mod's `$.state` contract: the relays a reload must not lose)
 cognition (text): clerks/{turn-scribe,distiller}.md + clerks/jev/*.yaml + skills/{hippo,checkup,dispatch}
                   + agents/lane.md
 resident (small): the capsule injected at SessionStart (§6 below)
@@ -698,8 +699,10 @@ an agent's own (PreCompact, below).
   self-narrative.
 
 Beside the four command hooks, `hooks/claude-hooks.json` names one **hooks module**
-(`"modules": ["./lane.ts"]`, a Claude Code mod), which registers the model-less relay (§3.6)
-and the panel row from `hooks/lane_row.ts`. The panel row uses a `ui.render` hook on the agent panel's
+(`"modules": ["./lane.ts"]`, a Claude Code mod), which registers the model-less relay (§3.6;
+its `turn.step` hook sees every subagent's requests and passes all but a relay's on, at one
+`$.state.get` for an agent's first request — §3.6 "A reload") and the panel row from
+`hooks/lane_row.ts`. The panel row uses a `ui.render` hook on the agent panel's
 `AgentRow`, matched to `hippo:lane` rows, plus a 5s redraw timer — the lane row (§3.6 "The
 row"). It is held to the same four conditions. (1) Its reason: the row it replaces,
 `subagentStatusLine`, is deprecated "in favor of mods" on 2.1.327 and listed as removed in the
@@ -1437,9 +1440,82 @@ record, the kill trap still works and main receives the final lines. A single la
 writes `.hippo/lanes/<id>.events.jsonl` as it reads Codex's stderr. The mod draws its messages
 as agent text, and its commands and patches as `Bash` and `Update` rows through the synthetic
 `mcp__hippo__codex` tool. The tool displays recorded results. A whole batch uses one-minute
-`--watch` windows for progress. The mod passes control to the agent's model if it cannot
-continue the relay, including when it finds no id or lane record. The agent body also covers
-the entire relay when mods are disabled.
+`--watch` windows for progress. The agent's model takes over only from `lane.md`'s own steps
+1–2 (below, "A reload"): the launch did not go to the background, its output shows no id, or
+the project has no lane record. The agent body also covers the entire relay when mods are
+disabled.
+
+**A reload must not hand a running relay to the model.** Incident (2026-12-04, steno, Claude
+Code 2.1.335): relays launched on 1.20.1 were reloaded onto 1.21.0 one minute in, and twice a
+relay ended with the prompt refusal — "The hippo:lane prompt must be the command alone … The
+first line received was "<task-notification>"…" — while its lane ran on, unreported. The cause,
+diagnosed by reading and then measured in part: the relays lived in a module variable, and "a
+reload runs `register` and `session.start` again. `$.state` … and `$.store` … stay; the
+module's own variables start over" (the mods reference). The new copy knew no relay, so its
+`turn.step` hook passed the agent's next request to the agent's model, which met a transcript
+of steps it never took and, at a wake, applied `lane.md`'s prompt check to the wake. Measured
+(2026-12-04, Claude Code 2.1.336, the 1.21.0 tree under `--plugin-dir`, a stub codex of 80s,
+main on Haiku, a comment appended to `hooks/lane.ts` 30s in): the module reloaded in 9.7ms;
+the old copy's open step still drew the next codex row; the new copy answered that row
+"This tool only draws a codex lane inside a hippo:lane relay; nothing ran"; and the two
+requests after it went to Haiku 5.5 (315 and 273 output tokens, 7.5k cache-read on the
+second), which in that run carried on with a `--watch` and the final lines. The handover is
+measured; the refusal it led to in the incident was not reproduced. Typing `/reload-plugins`
+with no file changed reloaded no hooks module (no `reloaded` line, relay undisturbed).
+
+So what a relay cannot read back from its lane's files is kept in `$.state` — the session's
+named values, which a reload leaves — under `hippo.relays`, by agent id: the command, the
+description, the cwd, the phase (`launch`, `id`, `grep`, `follow`, `watch`), the launch's
+output file and the dispatch id. The contract is `types/index.d.ts`, which
+`.claude-plugin/plugin.json` names as `"types"`; the value carries a shape tag (`relays-1`),
+so a later version that changes the fields reads an older value as none. Session scope is
+meant: a `claude --resume` kills the background lanes anyway. It is written at the spawn, at
+each change of phase — the launch's before its call goes out, so a rebuilt relay never
+launches twice — and when the launch's result names the output file; it is deleted when the
+relay replies, refuses, reports itself lost or hands over. Entries of a relay that never
+finished are pruned at `session.start` and at each lane spawn: those whose agent
+`$.agent.list()` no longer names and whose lane's record says it ended or whose wrapper is
+gone — a Workflow's agents are in no list, so a missing agent alone proves nothing.
+
+A request for an agent this copy does not hold but `$.state` does rebuilds the relay and goes
+on from its phase, whatever message started the step: a `<task-notification>`, or anything
+else, is a wake of a relay that has not replied, never a new prompt. The prompt check runs for
+a relay that has not launched, and only then. Nothing else is kept, because the rest can be
+had again: the lane's items are read from `events.jsonl` up to the reload and drawn from there
+on (rows the old copy had not drawn yet are skipped, never drawn twice); a Bash result that
+went to the old copy is asked for again — the grep, or the `--watch`, which prints an ended
+lane's final lines each time; a row's id is its turn, step and block, so a rebuilt relay
+repeats none. The row reads the id from the same value.
+
+What is left of the handover: the model takes over only while the transcript holds nothing
+but `lane.md`'s steps 1–2 — one real launch, one real grep — in a relay that was never
+rebuilt, which is the transcript `lane.md` would have written itself; the "no record" path
+below is that case. Past the id it is never asked. An error while following the lane's items
+falls back to `lane.md`'s plain `--watch` loop, in code — the earlier build ended a half-out
+response on a watch call and then gave the agent to the model; the watch call stays, the model
+does not, since the loop needs nothing the mod lacks. A relay that cannot go on at all — rebuilt
+with no output file, no id or no lane record, or a `--watch` that fails — ends its turn with one
+reply: "The hippo:lane relay lost track of its lane: <why>. The relay stopped nothing, so the
+lane may still be running. Its id is dispatch:<id>: `hippo dispatch --watch <id> --for 0`
+prints where it stands." (the failed watch's output after it, when there is one). A relay
+stopped mid-step (x on the row, Esc) keeps its entry: a later wake finds the lane's recorded
+end and replies with it.
+
+Measured with the fix (the same day and setup, the working tree under `--plugin-dir`): a
+comment appended to `hooks/lane.ts` 17s into the lane reloaded the module in 5.6ms; the next
+step logged `lane relay … rebuilt after a reload, in phase follow`; all 15 assistant rows of
+the agent's transcript carry 0 input and 0 output tokens; no codex row was lost or drawn
+twice; main received the lane's final lines once. A second lane in that session met
+`/reload-plugins` (no module reload) and then a save that also changed the manifest's version
+(1.21.0 → 1.21.1, same folder): rebuilt again, 0 tokens throughout, final lines delivered.
+Not measured: a reload that swaps the plugin's install folder (a marketplace update, cache
+`…/hippo/1.20.1` → `…/hippo/1.21.0`), which is what the incident was — `$.state` is named by
+plugin, not folder, and whether the host keeps it across that swap is open; a wake after the
+agent's turn had already ended; a Workflow's relay. The hook's cost: `agent.spawn` for a lane
+settled in 27.6ms and 17.8ms (12.2ms before, one sample; the engine's `settled in` figure),
+`session.start` at a reload in 18.7ms and 17.8ms (23.2ms before); a subagent that is no relay
+costs one `$.state.get` at its first request and nothing after (counted in the kit test; its
+time in a session was not measured).
 
 The first step checks that the trimmed prompt begins with `hippo dispatch` followed by
 whitespace. If it fails, the mod ends the turn with one reply giving the rule, the first line
@@ -1529,7 +1605,8 @@ them and Haiku was never called.
 Claude Code asks a mod's `ui.render` hook on `AgentRow` for each agent row as its props change;
 the hook's matcher takes `hippo:lane` rows only, so no other row enters the module. A running
 model-less relay supplies the id it read from the grep, since the Codex output it shows may
-name other dispatches. Otherwise the row reads the agent's transcript —
+name other dispatches; after a reload the row reads that id from `$.state` (`hippo.relays`,
+above). Otherwise the row reads the agent's transcript —
 `subagents/agent-<id>.jsonl` beside the session's
 transcript (`$.session.info()`) — for the lane's dispatch id (the last `dispatch:<id>`,
 `batch:<id>` or `--watch <id>` in it — the prompt, which comes first, is main's text and may

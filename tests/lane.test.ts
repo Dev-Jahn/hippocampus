@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 
-import { doneText, isDispatchCommand, parseItem } from '../hooks/lane'
+import { doneText, isDispatchCommand, lostText, parseItem } from '../hooks/lane'
 
 const RELAY = 'relay-1'
 const HEX = 'd' + 'a'.repeat(32)
@@ -23,13 +23,33 @@ const ITEMS = [
 type Chunk = { kind: string; index?: number; text?: string; id?: string; name?: string; json?: string }
 
 // The relay's one Bash call of a step, run as the engine runs it: through the module's hooks.
-async function runBash($: any, step: { chunks: Chunk[] }) {
-  const tool = step.chunks.find((c) => c.kind === 'tool')!
-  const input = JSON.parse(step.chunks.find((c) => c.kind === 'input')!.json!)
+async function runBash($: any, step: { chunks: Chunk[] }, agentId = RELAY) {
+  const tool = step.chunks.filter((c) => c.kind === 'tool').at(-1)!
+  const input = JSON.parse(step.chunks.filter((c) => c.kind === 'input').at(-1)!.json!)
   expect(tool.name).toBe('Bash')
-  await $.tool.call({ tool: 'Bash', tool_use_id: tool.id, agentId: RELAY, ...input } as never)
+  await $.tool.call({ tool: 'Bash', tool_use_id: tool.id, agentId, ...input } as never)
   return input
 }
+
+// What `$.state` keeps of the relays (types/index.d.ts), by agent id: `hippo.relays`, held here
+// as the host holds it, so a test reads it (`kept`) and starts from what a copy of the module
+// before a reload wrote (`reloaded`) — a relay this copy has never heard of.
+type Relays = Record<string, any>
+function sessionState(on: any) {
+  let held: { shape: string; value: Relays } | undefined
+  const state = { version: 0, reads: 0 }
+  on('state.get', () => (state.reads++, { value: { value: held, version: state.version } }))
+  on('state.set', ($: unknown, e: { value: typeof held; ifVersion?: number }) => {
+    const isSet = e.ifVersion === undefined || e.ifVersion === state.version
+    if (isSet) [held, state.version] = [e.value, state.version + 1]
+    return { value: { isSet, version: state.version } }
+  })
+  return Object.assign(state, {
+    kept: (): Relays => held?.value ?? {},
+    reloaded: (relays: Relays) => { [held, state.version] = [{ shape: 'relays-1', value: relays }, state.version + 1] },
+  })
+}
+const FOLLOWING = { command: COMMAND, description: 'parser fix', phase: 'follow', out: OUTPUT, id: `dispatch:${HEX}` }
 
 async function readStep($: any, index: number, agentId = RELAY) {
   const chunks: Chunk[] = []
@@ -41,8 +61,11 @@ async function readStep($: any, index: number, agentId = RELAY) {
 
 // Claude Code, as far as one relay needs it: the model (counted — it must never be asked), the
 // Bash tool (answering with the next text of `bash`), and the lane's files.
-function host(on: any, bash: string[], served: { lines: number }, record = RECORD) {
-  const asked = { model: 0, bash: 0 }
+// `world`: more of the record (`rec`), the agents `$.agent.list()` names, a `tail` that fails.
+function host(on: any, bash: string[], served: { lines: number; read?: number }, record = RECORD,
+  world: { rec?: Record<string, unknown>; listed?: string[]; noTail?: boolean } = {}) {
+  const asked = Object.assign(sessionState(on), { model: 0, bash: 0 })
+  on('agent.list', () => ({ value: (world.listed ?? []).map((id) => ({ id })) }))
   on('session.start', () => ({ cwd: '/work' }))
   on('tool.register', () => ({ value: { tool: 'mcp__hippo__codex' } }))
   on('agent.spawn', () => ({ model: 'claude-sonnet', agentId: RELAY }))
@@ -54,7 +77,7 @@ function host(on: any, bash: string[], served: { lines: number }, record = RECOR
   on('tool.call', ($: unknown, e: { tool: string }) => {
     if (e.tool === 'Bash') asked.bash++
     const text = bash.shift() ?? ''
-    return { result: { stdout: text, stderr: '' }, text }
+    return { result: { stdout: text, stderr: '' }, text, isError: /^Exit code /.test(text) }
   })
   on('session.cwd', () => ({ value: '/work' }))
   on('env.get', ($: unknown, e: { name: string }) => ({ value: e.name === 'HIPPO_DIR' && record ? '/work/.hippo' : undefined }))
@@ -65,7 +88,9 @@ function host(on: any, bash: string[], served: { lines: number }, record = RECOR
   })
   on('fs.exists', ($: unknown, e: { path: string }) => ({ value: e.path === record }))
   on('fs.read', ($: unknown, e: { path: string }) => {
-    if (e.path === record) return { value: JSON.stringify({ id: HEX, pid: 4242, scope: 'parser fix' }) }
+    if (e.path === record) return { value: JSON.stringify({ id: HEX, pid: 4242, scope: 'parser fix', ...world.rec }) }
+    // What a rebuilt relay reads at once: the lane's items so far.
+    if (record && e.path === record.replace('.json', '.events.jsonl')) return { value: ITEMS.slice(0, served.read ?? served.lines).join('') }
     // Codex's displayed output can mention a different dispatch after the real grep result.
     if (e.path === `/work/session/subagents/agent-${RELAY}.jsonl`) {
       return { value: `dispatch:${HEX}\ndispatch:d${'b'.repeat(32)}\n` }
@@ -75,6 +100,7 @@ function host(on: any, bash: string[], served: { lines: number }, record = RECOR
   on('process.run', ($: unknown, e: { argv: string[] }) => ({ value: { exitCode: 0, stdout: e.argv[0] === 'tail' ? ITEMS.slice(served.lines).join('') : '', stderr: '' } }))
   on('process.spawn', async function* ($: unknown, e: { argv: string[] }) {
     // `tail -n +K -F <id>.events.jsonl`: the lines from K on, as the wrapper has written them.
+    if (world.noTail) throw new Error('tail: cannot run')
     const from = Number(e.argv[2]!.slice(1)) - 1
     const lines = ITEMS.slice(from, served.lines)
     if (lines.length) yield { stream: 'stdout', text: lines.join('') }
@@ -116,6 +142,7 @@ test('a hippo:lane relay asks no model: launch, id, codex rows, final lines', as
   step = await readStep($, 1)
   bash.push(`dispatch:${HEX}`)
   expect((await runBash($, step)).command).toBe(`grep -m1 -oE '(batch:b|dispatch:d)[0-9a-f]{32}' '${OUTPUT}'`)
+  expect(asked.kept()).toEqual({ [RELAY]: { command: COMMAND, description: 'parser fix', phase: 'grep', out: OUTPUT } })
 
   // 3. codex's message as text, its two commands (started together) as two rows of one step.
   step = await readStep($, 2)
@@ -125,6 +152,8 @@ test('a hippo:lane relay asks no model: launch, id, codex rows, final lines', as
   const inputs = step.chunks.filter((c) => c.kind === 'input').map((c) => JSON.parse(c.json!))
   expect(inputs.map((i) => i.command)).toEqual(['sed -n 1,80p src/parser.py', 'pytest -q'])
   expect(step.result.stopReason).toBe('tool_use')
+  // What a reload would leave of this relay: the one thing its lane's files do not hold.
+  expect(asked.kept()).toEqual({ [RELAY]: FOLLOWING })
   const ui = await $.ui.mount({ plugin: 'hippo', component: 'AgentRow', surface: 'terminal',
     props: { id: RELAY, type: 'hippo:lane', cwd: '/work', tokenSamples: [] } as never })
   expect(panel).toMatch(/^codex · parser fix · /)
@@ -147,7 +176,142 @@ test('a hippo:lane relay asks no model: launch, id, codex rows, final lines', as
   step = await readStep($, 4)
   expect(step.result.answer).toBe(FINAL)
   expect(step.result.stopReason).toBe('end_turn')
-  expect(asked).toEqual({ model: 0, bash: 3 })
+  expect(asked).toMatchObject({ model: 0, bash: 3 })
+  expect(asked.kept()).toEqual({}) // a relay that replied leaves nothing behind
+})
+
+test('a relay whose module was reloaded mid-lane answers the wake itself, to the final lines', async ($, on) => {
+  const bash: string[] = []
+  // The lane wrote three items before the reload and the rest after it.
+  const served = { lines: ITEMS.length, read: 3 }
+  const asked = host(on, bash, served)
+  on('session.info', () => ({ value: { transcriptPath: '/work/none.jsonl' } }))
+  let panel: string | undefined
+  on('ui.render', { component: 'AgentRow' }, ($, e, next) => {
+    panel = e.props.body
+    return next(e)
+  })
+  mock.clock(on, { now: Date.parse('2026-10-02T02:00:15Z') })
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+  const WOKEN = 'relay-reloaded'
+  asked.reloaded({ [WOKEN]: FOLLOWING })
+
+  // The row finds the lane with no id in this copy and none in a transcript.
+  const ui = await $.ui.mount({ plugin: 'hippo', component: 'AgentRow', surface: 'terminal',
+    props: { id: WOKEN, type: 'hippo:lane', cwd: '/work', tokenSamples: [] } as never })
+  expect(panel).toMatch(/^codex · parser fix · /)
+  await ui.unmount()
+
+  // A codex row that was open across the reload still gets its result.
+  const row = await $.tool.call({ tool: 'mcp__hippo__codex', agentId: WOKEN, command: 'pytest -q', item: 2 } as never)
+  expect(row.result).toBe('Exit code 1\nF.. 1 failed')
+
+  // The wake (a `<task-notification>`, whatever the message): no prompt check, no model — what
+  // codex wrote since, then the final watch.
+  let step = await readStep($, 0, WOKEN)
+  expect(step.chunks.filter((c) => c.kind === 'text').map((c) => c.text)).toEqual(['One test fails; fixing it.'])
+  bash.push(`Exit code 3\nlane ${HEX} running`)
+  expect((await runBash($, step, WOKEN)).command).toBe(`hippo dispatch --watch ${HEX} --for 150`)
+  step = await readStep($, 1, WOKEN)
+  bash.push(FINAL)
+  await runBash($, step, WOKEN)
+  step = await readStep($, 2, WOKEN)
+  expect(step.result.answer).toBe(FINAL)
+  expect(asked).toMatchObject({ model: 0, bash: 2 })
+  expect(asked.kept()).toEqual({})
+})
+
+test('a reloaded relay goes on from its phase: one launch ever, the grep or the watch again', async ($, on) => {
+  const bash: string[] = []
+  const asked = host(on, bash, { lines: ITEMS.length })
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+  const base = { command: COMMAND, description: 'parser fix' }
+  asked.reloaded({
+    unlaunched: { ...base, phase: 'launch' },
+    wake: { command: '<task-notification>\n<task-id>b1</task-id>', description: '', phase: 'launch' },
+    grepping: { ...base, phase: 'grep', out: OUTPUT },
+    watching: { ...base, phase: 'watch', out: OUTPUT, id: `dispatch:${HEX}` },
+  })
+
+  // Nothing ran before the reload: the launch, and it is kept as out before the call is.
+  let step = await readStep($, 0, 'unlaunched')
+  expect((asked.kept()).unlaunched.phase).toBe('id')
+  bash.push(`Command running in background with ID: b1. Output is being written to: ${OUTPUT}. You will be notified.`)
+  expect((await runBash($, step, 'unlaunched')).command).toBe(COMMAND)
+  expect((asked.kept()).unlaunched).toEqual({ ...base, phase: 'id', out: OUTPUT })
+
+  // The prompt check is the first step's alone, reload or not.
+  step = await readStep($, 0, 'wake')
+  expect(step.result.answer).toMatch(/^The hippo:lane prompt must be the command alone.*"<task-notification>"/)
+
+  // The grep's result went to the copy before: the grep again, then the lane.
+  step = await readStep($, 0, 'grepping')
+  bash.push(`dispatch:${HEX}`)
+  expect((await runBash($, step, 'grepping')).command).toMatch(/^grep -m1 /)
+  step = await readStep($, 1, 'grepping')
+  expect((await runBash($, step, 'grepping')).command).toBe(`hippo dispatch --watch ${HEX} --for 150`)
+
+  // So with a watch: an ended lane prints its final lines each time.
+  step = await readStep($, 0, 'watching')
+  bash.push(FINAL)
+  await runBash($, step, 'watching')
+  expect((await readStep($, 1, 'watching')).result.answer).toBe(FINAL)
+  expect(asked.model).toBe(0)
+  expect(Object.keys(asked.kept()).sort()).toEqual(['grepping', 'unlaunched'])
+})
+
+test('a reloaded relay that cannot go on says so once, with the id and the watch command', async ($, on) => {
+  const asked = host(on, [], { lines: 0 }, '')
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+  asked.reloaded({
+    'no-record': FOLLOWING,
+    'no-output': { command: COMMAND, description: 'parser fix', phase: 'id' },
+  })
+  let step = await readStep($, 0, 'no-record')
+  expect(step.result.answer).toBe(`The hippo:lane relay lost track of its lane: no lane record was found. The relay stopped nothing, so the lane may still be running. Its id is dispatch:${HEX}: \`hippo dispatch --watch ${HEX} --for 0\` prints where it stands.`)
+  expect(step.result.stopReason).toBe('end_turn')
+  expect(step.result.toolUses).toEqual([])
+  step = await readStep($, 0, 'no-output')
+  expect(step.result.answer).toBe(lostText({}, 'the launch named no output file'))
+  expect(step.result.answer).toMatch(/No dispatch id was read\.$/)
+  expect(asked).toMatchObject({ model: 0, bash: 0 })
+  expect(asked.kept()).toEqual({})
+  // Nothing is kept of them: a later message is the agent's model's.
+  await readStep($, 1, 'no-record')
+  expect(asked.model).toBe(1)
+})
+
+test('past the id the model is never asked: a lane that cannot be followed is watched, a failed watch reported', async ($, on) => {
+  const bash = [
+    `Command running in background. Output is being written to: ${OUTPUT}. You will be notified.`,
+    `dispatch:${HEX}`,
+    'Exit code 2\ndispatch --watch: no lane record',
+  ]
+  const asked = host(on, bash, { lines: 0 }, RECORD, { noTail: true })
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+  await $.agent.spawn({ prompt: COMMAND, description: 'parser fix', subagentType: 'hippo:lane' } as never)
+  await runBash($, await readStep($, 0))
+  await runBash($, await readStep($, 1))
+  let step = await readStep($, 2)
+  expect((await runBash($, step)).command).toBe(`hippo dispatch --watch ${HEX} --for 150`)
+  expect((asked.kept())[RELAY].phase).toBe('watch')
+  step = await readStep($, 3)
+  expect(step.result.answer).toBe(lostText({ id: `dispatch:${HEX}` }, 'its `--watch` call failed', 'Exit code 2\ndispatch --watch: no lane record'))
+  expect(asked).toMatchObject({ model: 0, bash: 3 })
+  expect(asked.kept()).toEqual({})
+})
+
+test('kept relays are pruned once their agent is gone and their lane is over', async ($, on) => {
+  const world = { rec: {} as Record<string, unknown>, listed: ['listed'] }
+  const asked = host(on, [], { lines: 0 }, RECORD, world)
+  const relays = { listed: FOLLOWING, unlisted: FOLLOWING, 'no-id': { command: COMMAND, description: '', phase: 'id' } }
+  asked.reloaded(relays)
+  // A Workflow's agents are in no list: a running lane keeps its relay.
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+  expect(asked.kept()).toEqual(relays)
+  world.rec = { ended: '2026-10-02T02:02:10Z', status: 'exited' }
+  await $.agent.spawn({ prompt: COMMAND, description: 'next lane', subagentType: 'hippo:lane' } as never)
+  expect(Object.keys(asked.kept()).sort()).toEqual(['listed', 'no-id', RELAY])
 })
 
 test('the relay hands the conversation to the model when there is no lane record', async ($, on) => {
@@ -161,6 +325,7 @@ test('the relay hands the conversation to the model when there is no lane record
   await runBash($, await readStep($, 1))
   expect((await readStep($, 2)).result.answer).toBe('model')
   expect(asked.model).toBe(1)
+  expect(asked.kept()).toEqual({}) // the model's from here on, through a reload too
 })
 
 test('a hippo:lane relay refuses a non-command prompt on its first step', async ($, on) => {
@@ -180,7 +345,7 @@ test('a hippo:lane relay refuses a non-command prompt on its first step', async 
     await $.agent.spawn({ prompt, description: 'parser fix', subagentType: 'hippo:lane' } as never)
     const step = await readStep($, 0)
     const refusal = `The hippo:lane prompt must be the command alone, beginning with \`hippo dispatch\`. The first line received was ${JSON.stringify(firstLine)}. Use \`-C <dir>\` for the lane's working directory.`
-    expect(asked).toEqual({ model: 0, bash: 0 })
+    expect(asked).toMatchObject({ model: 0, bash: 0 })
     expect(step.chunks).toEqual([
       { kind: 'text', index: 0, text: refusal },
       { kind: 'stop', stopReason: 'end_turn', usage: null },
@@ -194,8 +359,11 @@ test('a hippo:lane relay refuses a non-command prompt on its first step', async 
 test('the mod leaves other agents to the model and denies stray codex row calls', async ($, on) => {
   const asked = host(on, [], { lines: 0 })
   await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
-  await readStep($, 0, 'some-other-agent')
-  expect(asked.model).toBe(1)
+  // Its first step asks `$.state` whether a reload left a relay under that id; later ones nothing.
+  const reads = asked.reads
+  for (const index of [0, 1, 2]) await readStep($, index, 'some-other-agent')
+  expect(asked.model).toBe(3)
+  expect(asked.reads - reads).toBe(1)
   const denied = await $.tool.call({ tool: 'mcp__hippo__codex', command: 'ls', item: 0 } as never)
   expect(denied.deny).toMatch(/nothing ran/)
 })
