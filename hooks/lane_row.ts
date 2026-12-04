@@ -1,3 +1,4 @@
+import { atom, read } from 'claude-code'
 import type { AgentInfo, EngineInterface as Engine, On } from 'claude-code'
 
 // The agent-panel row of each hippo:lane agent (DESIGN §3.6 "The row"): its codex lane's
@@ -22,6 +23,10 @@ const SCOPE_CHARS = 48 // a lane's scope in a batch row's `last:`, as the wrappe
 const EVERY_MS = 5000
 
 type Rec = Record<string, any>
+
+// hooks/lane.ts's kept relays, spelled here too: the engine reads a state name off the file that
+// uses it. The tag is that file's.
+const KEPT = atom({ plugin: 'hippo', key: 'relays' } as const, {}, { shape: 'relays-1' })
 
 /** What a row needs from outside: the time, a record by id, whether a pid still runs. */
 export type Io = {
@@ -230,12 +235,15 @@ function keepFresh($: Engine) {
   ticking = timer
 }
 
+/** `relayId`: the id (`dispatch:d…`, `batch:b…`) the relay this copy of the module holds read
+ * from its grep; a relay from before a reload has it in `$.state`. */
 export function registerLaneRow(on: On, relayId: (agentId: string) => string | undefined) {
   on('ui.render', { component: 'AgentRow', props: { type: LANE_AGENT } }, async ($, e, next) => {
     keepFresh($)
     let body: string | undefined
     try {
-      body = await rowBody($, e.props, relayId(e.props.id))
+      const id = relayId(e.props.id) ?? (await read($, KEPT))[e.props.id]?.id
+      body = await rowBody($, e.props, id?.slice(id.indexOf(':') + 1))
     } catch (err) {
       // An ask superseded by a newer one is aborted mid-call (measured, 2.1.327): no failure.
       if (!next.signal.aborted) $.ui.log(`hippo: lane row ${e.props.id} left as drawn (${err})`, { to: 'debug' })
