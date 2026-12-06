@@ -169,7 +169,9 @@ entries:
     its progress in that agent's Activity every minute — then `hippo dispatch --batch m.yaml`
     for the harvest (one-row way if a lane failed: the rerun relaunches it first). Cost, in
     relays: zero model calls on the mod path. The Haiku fallback makes additional calls as
-    watch windows expire.
+    watch windows expire. A relay's row reads `hippo[<model>:<effort>]` — the lane's own, e.g.
+    `hippo[gpt-6-sol:high]` — where a model's name would be: no Claude model runs for it, and
+    what a relay cost is the Workflow record's total tokens.
   - *A wide batch*: `Agent(subagent_type: "hippo:lane", description: "<batch scope>", prompt:
     "hippo dispatch --batch m.yaml")` — one row (`codex batch · m · 6m02s · 4 running · 12/40
     done · 1 failed · last: …`), one relay for the whole batch, the harvest in its reply (a

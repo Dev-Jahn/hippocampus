@@ -38,6 +38,12 @@ import { alive, findHippoFrom, registerLaneRow } from './lane_row'
 // `--watch` command main can run. Without mods (Codex host, --safe-mode, disableAllHooks,
 // Claude Code's hooks-module rollout switched off), lane.md supplies the check and the whole
 // relay.
+//
+// The relay is shown as the lane it relays (DESIGN §3.6 "What a relay is shown as"): its spawn
+// names the agent's model `hippo[<model>:<effort>]`, read off the command, so the agent panel,
+// `/workflows` and the transcript name the lane's model where they would have named Haiku — a
+// model that, on this path, never runs. No model answers to that name, so every step handed to
+// the agent's model goes out as FALLBACK_MODEL, whichever copy of the module hands it over.
 
 const AGENT = 'hippo:lane'
 const TOOL = 'codex'
@@ -50,6 +56,9 @@ const ID_WAIT_SECONDS = 60 // how long the launch may take to print its id
 const LIVENESS_EVERY = 5 // seconds between record checks while codex is quiet
 const ID_RE = /(batch:b|dispatch:d)[0-9a-f]{32}/
 const OUTPUT_RE = /Output is being written to: (\S+?)\.?(?:\s|$)/
+/** The model a step handed over runs on: agents/lane.md's `model:`. */
+export const FALLBACK_MODEL = 'haiku'
+const LABEL_RE = /^hippo\[/
 
 type Item =
   | { k: 'exec'; n: number; cmd: string; cwd?: string }
@@ -133,6 +142,161 @@ async function prune($: Engine) {
 
 export function isDispatchCommand(prompt: string): boolean {
   return /^hippo dispatch\s/.test(prompt.trim())
+}
+
+/**
+ * What a relay is shown as, in place of a model: `hippo[<model>:<effort>]`, `hippo[<model>]`
+ * with no effort known, `hippo[<executor>]` with no model known. Only what a screen keeps is
+ * written (parentheses and spaces are dropped there; brackets stay). The same function as
+ * `relay_label` in cli/hippo_cli.py, which writes it into a batch's Workflow script
+ * (tests/relay_labels.ts holds both to the same strings).
+ */
+export function relayLabel(executor: string, model = '', effort = ''): string {
+  const [m, f] = [model, effort].map((s) => s.replace(/[^A-Za-z0-9._:/@-]/g, ''))
+  return `hippo[${m ? (f ? `${m}:${f}` : m) : executor}]`
+}
+
+const opensSpan = (s: string, i: number) => `'"\``.includes(s[i]!) || (s[i] === '$' && '({'.includes(s[i + 1] ?? ' '))
+
+// The index after the quoted or substituted span that opens at s[i] — '…', "…", `…`, $(…),
+// ${…} — or -1 where it never closes or holds a here-document, whose text follows no rule here.
+function spanEnd(s: string, i: number): number {
+  const c = s[i]!
+  if (c === "'") return s.indexOf("'", i + 1) + 1 || -1
+  const [open, close] = c !== '$' ? ['', c] : s[i + 1] === '(' ? ['(', ')'] : ['{', '}']
+  let depth = 1
+  for (let j = i + (open ? 2 : 1); j < s.length;) {
+    const d = s[j]!
+    if (d === '\\') j += 2
+    else if (d === close) {
+      if (!--depth) return j + 1
+      j++
+    } else if (d === open) {
+      depth++
+      j++
+    } else if (open === '(' && d === '<' && s[j + 1] === '<') return -1
+    else if (c !== '`' && opensSpan(s, j) && !(c === '"' && d === "'")) {
+      if ((j = spanEnd(s, j)) < 0) return -1
+    } else j++
+  }
+  return -1
+}
+
+/**
+ * A command line's words, as a shell would split them. A word the shell computes (`$VAR`,
+ * `$(…)`, backquotes) is null: it is there, and what it says is not known here. The words stop
+ * where the text stops being readable — an open quote, a here-document.
+ */
+export function shellWords(s: string): (string | null)[] {
+  const words: (string | null)[] = []
+  let word: string | null = ''
+  let open = false
+  for (let i = 0; i < s.length;) {
+    const c = s[i]!
+    if (/\s/.test(c)) {
+      if (open) words.push(word)
+      word = ''
+      open = false
+      i++
+      continue
+    }
+    open = true
+    if (c === '\\') {
+      if (word !== null) word += s[i + 1] ?? ''
+      i += 2
+    } else if (!opensSpan(s, i)) {
+      word = c === '$' || word === null ? null : word + c
+      i++
+    } else {
+      const end = spanEnd(s, i)
+      if (end < 0) return words
+      const inner = s.slice(i + 1, end - 1)
+      if (c === "'") word = word === null ? null : word + inner
+      else if (c === '"' && !/[$`]/.test(inner.replace(/\\[^]/g, ''))) word = word === null ? null : word + inner.replace(/\\(["\\$`\n])/g, (_, ch) => (ch === '\n' ? '' : ch))
+      else word = null
+      i = end
+    }
+  }
+  if (open) words.push(word)
+  return words
+}
+
+const WRAPPER_FLAGS = ['kind', 'scope', 'task', 'depth', 'executor'] // split_dispatch_argv's own
+// AGY_VALUE_FLAGS (cli/hippo_cli.py): agy's flags that take the next word as their value.
+const AGY_VALUE_FLAGS = new Set(['C', 'add-dir', 'agent', 'conversation', 'r', 'resume', 'effort', 'input-format', 'i',
+  'prompt-interactive', 'json-schema', 'log-file', 'mode', 'model', 'output-format', 'p', 'print', 'prompt',
+  'print-timeout', 'project', 'settings'])
+const AGY_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']
+
+/**
+ * The label of the lane a `hippo dispatch …` command launches, by the wrapper's own reading of
+ * that command (split_dispatch_argv, then exec_label for codex or agy_label for agy), so it
+ * names the model and effort the lane's record will. What the command does not say is left out
+ * and never guessed: a model or effort the shell computes, one a resume takes from its lane's
+ * record, a flag spelling the wrapper does not read. A batch names no model: `hippo[batch]`
+ * for the whole batch; for one entry the label its Workflow script gave the agent (`given`),
+ * else `hippo[entry]`. A watch is `hippo[watch]`.
+ */
+export function laneLabel(command: string, given?: string): string {
+  const words = shellWords(command.trim()).slice(2) // past `hippo dispatch`
+  const head = words.includes('--') ? words.slice(0, words.indexOf('--')) : words
+  if (head.includes('--batch')) return !head.includes('--entry') ? 'hippo[batch]' : given && LABEL_RE.test(given) ? given : 'hippo[entry]'
+  if (head.includes('--watch')) return 'hippo[watch]'
+  // null: a word the shell computes; '': not given.
+  let executor: string | null = 'codex'
+  const rest: (string | null)[] = []
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i] ?? null
+    if (w === '--') {
+      rest.push(...words.slice(i + 1))
+      break
+    }
+    if (w === '--fast') continue
+    const flag = w === null ? undefined : WRAPPER_FLAGS.find((f) => w === `--${f}` || w.startsWith(`--${f}=`))
+    if (w === null || !flag) rest.push(w)
+    else {
+      const value = w === `--${flag}` ? words[++i] ?? null : w.slice(flag.length + 3)
+      if (flag === 'executor') executor = value === '' ? 'codex' : value
+    }
+  }
+  let model: string | null = ''
+  let effort: string | null = ''
+  if (executor === 'codex') {
+    for (let i = 0; i < rest.length; i++) {
+      const value = i + 1 < rest.length ? rest[i + 1] ?? null : ''
+      if (rest[i] === '-m' || rest[i] === '--model') model = value
+      else if (rest[i] !== '-c') continue
+      else if (value === null) effort = null
+      else if (value.startsWith('model_reasoning_effort=')) effort = value.slice('model_reasoning_effort='.length).replace(/^"+|"+$/g, '')
+    }
+  } else if (executor === 'agy') {
+    for (let i = 0; i < rest.length; i++) {
+      const flag = /^--?([^=]*)(=?)([^]*)$/.exec(rest[i] ?? '')
+      if (!flag) continue
+      const value = flag[2] ? flag[3]! : AGY_VALUE_FLAGS.has(flag[1]!) ? rest[++i] ?? null : ''
+      if (flag[1] === 'model') model = value
+      if (flag[1] === 'effort') effort = value
+    }
+    // agy_model: `gemini-4-hydrogen-low` is `gemini-4-hydrogen` at `low`.
+    const slug: string = model ?? ''
+    const cut = slug.lastIndexOf('-')
+    const baked = cut > 0 && AGY_EFFORTS.includes(slug.slice(cut + 1)) ? slug.slice(cut + 1) : ''
+    if (baked) model = slug.slice(0, cut)
+    if (effort === '') effort = baked
+  } else return 'hippo[lane]' // an executor the shell computes, or one the wrapper will refuse
+  return relayLabel(executor, model ?? '', effort ?? '')
+}
+
+/** A step handed to the agent's model: a relay's label names none, so it runs on lane.md's. */
+function handedOver(e: TurnStepInput): TurnStepInput {
+  return LABEL_RE.test(e.model) ? { ...e, model: FALLBACK_MODEL } : e
+}
+
+/** The agent header's model text for a relay: the label with the parentheses a screen drops
+ * from a model's name (it arrives as `hippo[…] with <effort> effort` — the effort is the
+ * fallback's, and no part of the lane). */
+export function headerLabel(model: string): string {
+  return model.replace(/^hippo\[([^\]]*)\].*$/s, 'hippo($1)')
 }
 
 export function parseItem(line: string): Item {
@@ -449,8 +613,10 @@ export const register: Register = (on) => {
     return started
   })
 
+  // A relay is spawned under its lane's label; a prompt the first step will refuse is spawned
+  // as it came.
   on('agent.spawn', { subagentType: AGENT }, async ($, e, next) => {
-    const started = await next(e)
+    const started = await next(isDispatchCommand(e.prompt) ? { ...e, model: laneLabel(e.prompt, e.model) } : e)
     if (started.agentId) {
       const relay = newRelay(e.prompt, e.description ?? '', e.cwd)
       relays.set(started.agentId, relay)
@@ -463,13 +629,16 @@ export const register: Register = (on) => {
 
   // Only a subagent's requests reach this hook (the matcher is checked before the plugin is
   // entered: main's never do); of those, only a hippo:lane relay's are answered. Any other
-  // agent's first step here costs one `$.state.get`, its later ones nothing.
+  // agent's first step here costs one `$.state.get`, its later ones nothing. Every step passed
+  // on goes through `handedOver`: an agent under a relay's label is a hippo:lane agent whatever
+  // this copy holds of it — handed over steps ago, or by a copy before a reload — and its model
+  // is lane.md's.
   on('turn.step', { agentId: /./ }, async function* ($, e, next) {
     const agentId = e.agentId!
     const relay = others.has(agentId) ? undefined : await relayOf($, agentId)
     if (!relay) {
       others.add(agentId)
-      return yield* next(e)
+      return yield* next(handedOver(e))
     }
     let yielded = false
     try {
@@ -500,7 +669,7 @@ export const register: Register = (on) => {
     // Only lane.md's own steps 1–2 are in the transcript: its model carries on from there.
     await forget($, agentId)
     others.add(agentId)
-    return yield* next(e)
+    return yield* next(handedOver(e))
   })
 
   // The relay's own Bash calls (launch, grep, watch) carry this module's ids, so they alone reach
@@ -531,6 +700,19 @@ export const register: Register = (on) => {
     const done = relay.dones.get(item.n)
     if (!done) return { result: 'No result: the lane ended before codex printed one.' }
     return done.rc ? { isError: true, result: doneText(done) } : { result: doneText(done) }
+  })
+
+  // The header of a relay's transcript (the agent view) names the lane as `hippo(<model>:<effort>)`
+  // and nothing of a Claude model. Only a header whose model is a relay's label enters here.
+  on('ui.render', { component: 'Welcome', props: { model: LABEL_RE } }, async ($, e) => {
+    const { Box, Text } = $.ui.resolve(e)
+    return Box({
+      flexDirection: 'column',
+      children: [
+        Text({ bold: true, children: [headerLabel(e.props.model)] }),
+        ...(e.props.cwd ? [Text({ color: 'inactive', children: [e.props.cwd] })] : []),
+      ],
+    })
   })
 
   // A codex row is drawn as its native twin: a command as `⏺ Bash(<command>)`, a patch as

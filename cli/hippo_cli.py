@@ -3001,6 +3001,16 @@ def exec_label(rest):
     return f"codex/{model or 'unset'}/{effort or 'unset'}"
 
 
+def relay_label(executor, model, effort):
+    """What a hippo:lane relay is shown as in Claude Code, in place of a model (§3.6, "What a
+    relay is shown as"): `hippo[<model>:<effort>]`, `hippo[<model>]` with no effort known,
+    `hippo[<executor>]` with no model known. Only what a screen keeps is written. The same
+    function as `relayLabel` in hooks/lane.ts, which names a relay's agent so at its spawn
+    (tests/relay_labels.ts holds both to the same strings)."""
+    model, effort = (re.sub(r"[^A-Za-z0-9._:/@-]", "", s or "") for s in (model, effort))
+    return f"hippo[{(f'{model}:{effort}' if effort else model) if model else executor}]"
+
+
 FANOUT_BUDGET_USD = 500.0  # per parent per 24h — override: config.yaml dispatch.max_wave_usd
 FANOUT_RESERVE_MTOK = (1.0, 0.2)  # nominal (input, output) Mtok reserved per unfinished child
 
@@ -6179,10 +6189,22 @@ def js(value):
     return json.dumps(value, ensure_ascii=True)
 
 
-def workflow_face(mp, concurrency, entries):
+def routed(plan, en):
+    """(model, effort) an entry launches on: its own, else what the plan suggested for it
+    (route_one) — model None where neither names one."""
+    if en["model"] is not None:
+        return en["model"], en["effort"]
+    suggested = (plan.get(en["id"]) or {}).get("suggested") or {}
+    return suggested.get("model"), suggested.get("effort") or en["effort"]
+
+
+def workflow_face(mp, concurrency, entries, plan):
     """`<manifest>.workflow.js`, the batch's Workflow face (§3.6): every entry runs as `hippo
     dispatch --batch <manifest> --entry <id>` under a hippo:lane relay, at most `concurrency`
-    at once, and the run returns {entry id: the relay's reply}. Rules a Workflow script must
+    at once, and the run returns {entry id: the relay's reply}. Each relay is given its lane's
+    label as its model (relay_label, off the entry as `plan` routes it): that is what a queued
+    agent is shown as, and what the mod keeps once it runs — an `--entry` command names no
+    model for it to read. Rules a Workflow script must
     keep: `meta` first and a pure literal (here, JSON), plain JavaScript, no clock or randomness,
     nothing but the agent() global — and every string from the manifest is JSON-encoded."""
     mp = mp.resolve()
@@ -6194,7 +6216,7 @@ def workflow_face(mp, concurrency, entries):
                            "hippo dispatch --batch, one hippo:lane relay per entry",
             "phases": [{"title": k} for k in kinds]}
     lanes = [{"id": en["id"], "label": one_line(en["scope"], LANE_SCOPE_CHARS),
-              "phase": en["kind"],
+              "phase": en["kind"], "model": relay_label(en["executor"], *routed(plan, en)),
               "cmd": f"hippo dispatch --batch {shlex.quote(str(mp))} --entry "
                      f"{shlex.quote(en['id'])}"}
              for en in entries]
@@ -6211,7 +6233,8 @@ def workflow_face(mp, concurrency, entries):
         "  while (next < LANES.length) {\n"
         "    const lane = LANES[next++]\n"
         "    replies[lane.id] = await agent(lane.cmd,\n"
-        "      {agentType: 'hippo:lane', label: lane.label, phase: lane.phase})\n"
+        "      {agentType: 'hippo:lane', label: lane.label, phase: lane.phase, "
+        "model: lane.model})\n"
         "  }\n"
         "}\n"
         "await Promise.all(Array.from({length: Math.min(CONCURRENCY, LANES.length)}, relay))\n"
@@ -6228,12 +6251,11 @@ def run_dry(mp, entries, hp, concurrency):
         print("--dry-run: judge off — no TYPESAFE_API_KEY; showing the deterministic part only",
               file=sys.stderr)
     rows = plan_pass(mp, entries, hp, sys.stdout)
-    face = workflow_face(mp, concurrency, entries)
     # What `--entry` would route each model-less entry by (route_one), read off the plan file
     # this dry run just wrote — or, with the judge off, one an earlier dry run left.
     plan = plan_records(mp)
-    bare = [en["id"] for en in entries if en["model"] is None
-            and not ((plan.get(en["id"]) or {}).get("suggested") or {}).get("model")]
+    face = workflow_face(mp, concurrency, entries, plan)
+    bare = [en["id"] for en in entries if routed(plan, en)[0] is None]
     if bare:
         why = ("the judge suggested none" if on else
                "no plan record routes them and the judge is off (no TYPESAFE_API_KEY)")

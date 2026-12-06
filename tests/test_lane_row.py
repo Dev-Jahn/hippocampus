@@ -22,7 +22,7 @@ def test_the_lane_modules_pass_their_kit_tests(tmp_path):
     shutil.copytree(REPO_ROOT / "hooks", plugin / "hooks")
     shutil.copytree(REPO_ROOT / "types", plugin / "types")  # the `$.state` contract the manifest names
     (plugin / "tests").mkdir()
-    for name in ("lane_row.test.ts", "lane.test.ts"):
+    for name in ("lane_row.test.ts", "lane.test.ts", "relay_labels.ts"):
         shutil.copy(REPO_ROOT / "tests" / name, plugin / "tests")
     proc = subprocess.run([CLAUDE, "plugin", "test", str(plugin)], cwd=tmp_path,
                           capture_output=True, text=True, timeout=120)

@@ -541,12 +541,54 @@ def test_the_dry_run_writes_a_workflow_face_main_can_run(tmp_project, tmp_path):
     for lane in lanes:
         assert shlex.split(lane["cmd"]) == ["hippo", "dispatch", "--batch",
                                             str(manifest.resolve()), "--entry", lane["id"]]
-    assert "agentType: 'hippo:lane', label: lane.label, phase: lane.phase" in text
+    # Each relay is named for its lane — what a queued agent shows where a model would be.
+    assert {lane["model"] for lane in lanes} == {"hippo[gpt-6-luna:low]"}
+    assert ("agentType: 'hippo:lane', label: lane.label, phase: lane.phase, model: lane.model"
+            in text)
     # What the node run below measures, kept checkable where there is no node.
     assert "Math.min(CONCURRENCY, LANES.length)" in text
     for banned in ("Date.now", "Math.random", "new Date(", "require(", "import ", "process.",
                    "${", "`"):
         assert banned not in text, banned
+
+
+def test_a_relay_is_labelled_by_what_its_entry_launches_on(tmp_project, tmp_path):
+    """The script's `model:` is the lane's label: the entry's own model and effort, else the
+    plan's suggestion (what `--entry` will route it by), else the executor alone — never a
+    guessed model."""
+    manifest = _manifest(tmp_project, "mix.yaml", """        defaults: {kind: impl}
+        entries:
+          - {id: own, scope: a, model: gpt-6-sol, effort: high, prompt: go}
+          - {id: planned, scope: b, prompt: go}
+          - {id: bare, scope: c, prompt: go}
+          - {id: agy, scope: d, executor: agy, model: gemini-4-hydrogen, effort: low, prompt: go}
+        """)
+    (tmp_project / "mix.plan.jsonl").write_text(json.dumps(
+        {"id": "planned", "suggested": {"model": "gpt-6-luna", "effort": "low"}}) + "\n",
+        encoding="utf-8")
+    proc = _hippo(tmp_project, _env(tmp_path), "--batch", manifest.name, "--dry-run")
+    assert proc.returncode == 0, proc.stderr
+    assert "no model for bare" in proc.stderr
+    _, _, lanes, _ = _face_parts(tmp_project / "mix.workflow.js")
+    assert {lane["id"]: lane["model"] for lane in lanes} == {
+        "own": "hippo[gpt-6-sol:high]", "planned": "hippo[gpt-6-luna:low]",
+        "bare": "hippo[codex]", "agy": "hippo[gemini-4-hydrogen:low]"}
+
+
+def test_the_label_is_the_one_the_mod_reads_off_a_command():
+    """tests/relay_labels.ts is read by tests/lane.test.ts too: the label the mod computes
+    from a single lane's command is the one this side makes of the `exec` that command
+    records (`unset` being what the command does not say)."""
+    text = (REPO_ROOT / "tests" / "relay_labels.ts").read_text(encoding="utf-8")
+    cases = json.loads(text[text.index("["):text.rindex("]") + 1])
+    assert len(cases) > 8
+    for case in cases:
+        argv = shlex.split(case["command"])
+        assert argv[:2] == ["hippo", "dispatch"]
+        *_, rest, ex = hippo_cli.split_dispatch_argv(argv[2:])
+        name, model, effort = ex.label(rest).split("/")
+        said = [("" if v == "unset" else v) for v in (model, effort)]
+        assert hippo_cli.relay_label(name, *said) == case["label"], case["command"]
 
 
 HOSTILE = ['quote " and \\ backslash', "it's </script><!-- ${x} `tick`",
@@ -605,7 +647,8 @@ def test_the_workflow_face_parses_and_runs_with_hostile_strings(tmp_path, run_hi
     assert list(got["out"]) == list(want), "replies in entry order"
     for call, en in zip(got["calls"], entries):
         assert call["opts"] == {"agentType": "hippo:lane", "label": want[en["id"]],
-                                "phase": en.get("kind", "impl")}
+                                "phase": en.get("kind", "impl"),
+                                "model": "hippo[gpt-6-luna:medium]"}
         assert shlex.split(call["prompt"]) == ["hippo", "dispatch", "--batch",
                                                str(manifest.resolve()), "--entry", en["id"]]
 

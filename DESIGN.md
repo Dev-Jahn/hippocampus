@@ -716,6 +716,23 @@ none (measured: stopped 34s after the last lane agent finished, as its row was d
 It only draws a row; it refuses nothing. It is in `claude-hooks.json`, never `hooks.json`:
 codex rejects the unknown `modules` key and would drop that whole file.
 
+The same module names a relay for its lane (§3.6 "What a relay is shown as"): its `agent.spawn`
+hook, matched to `hippo:lane`, sets the agent's model to the lane's label, and a `ui.render`
+hook on `Welcome` — the header of a transcript on screen — draws that label in a relay's
+agent view. (1) The reason, an incident (2026-12-04, hippo 1.21.0): a batch's relays
+were listed as "Haiku 5.5" while running and as the session's own model while queued, a
+session read that as Claude subagents spending its usage, stopped 8 healthy lanes and gave up
+the Workflow face — while the mod was answering every one of their steps and no Claude model
+ran. (2) Cost on what it passes: the spawn hook is matched by the engine to `hippo:lane`
+spawns and reads the prompt it already holds — no file, no process; the header hook is
+matched by the engine to a model text beginning `hippo[`, so main's header and every other
+agent's never enter the module, and a relay's header settles in 0.8ms median, 8.4ms max (13
+calls, 2.1.337, the engine's `settled in` figure); nothing here runs per tool call or per
+prompt. The one
+addition on a path every subagent's request takes is a prefix test on the request's model
+name before it is passed on. (3) Silence: with no relay on screen neither hook runs. (4) Both
+only name what is shown; neither refuses a spawn or a step.
+
 ### 3.5 The scribe pipeline (inside `hippo scribe`)
 
 1. Non-blocking flock on `.hippo/scribe.lock` — if it is held, just exit (the cursor covers the gap
@@ -1445,6 +1462,60 @@ as agent text, and its commands and patches as `Bash` and `Update` rows through 
 the project has no lane record. The agent body also covers the entire relay when mods are
 disabled.
 
+**What a relay is shown as.** Claude Code names an agent by its model: a relay read "Haiku
+5.5" while it ran and, queued in a Workflow, the session's default model — for an agent whose
+every step the mod answers (the incident in §3.4). So the relay carries its lane's name where
+a model's would be: `hippo[<model>:<effort>]`, e.g. `hippo[gpt-6-sol:high]`. Measured on
+2.1.336/2.1.337: an `agent.spawn` hook that passes the spawn on with `model` set to any string
+is taken as it is — the agent's transcript (`message.model`), its `meta.json`, the Workflow
+record's running entries, the `/workflows` list and the agent view's header all show it;
+rewriting only the returned model changes nothing, and neither does a `usage.model` returned
+from a step. A queued Workflow agent shows the `model:` its `agent()` call names, which a hook
+cannot reach, and once it runs the hook's value wins — so the generated Workflow script
+(`--dry-run`, below) and the hook must produce one string. Screens keep letters, digits and
+`. - _ : / [ ] @` of a model's name and drop `( ) { } < >`, spaces and `+ , =`: hence the
+brackets, and a label is written with kept characters only. `/cost` is unchanged — a relay
+that asks no model adds nothing to it; what a relay cost is the total tokens of its Workflow
+record.
+
+The label says what is known and no more (`laneLabel` in `hooks/lane.ts`, `relay_label` in
+`cli/hippo_cli.py`; `tests/relay_labels.ts` holds the two to the same strings):
+
+- *A single lane*: the mod reads the command as the wrapper will — `split_dispatch_argv`,
+  then `exec_label` (codex: `-m`/`--model`, `-c model_reasoning_effort=…`) or `agy_label`
+  (`--model`, `--effort`, an effort in the slug) — so the label agrees with the record's
+  `exec`. Model and effort: `hippo[<model>:<effort>]`; no effort: `hippo[<model>]`; no model:
+  `hippo[codex]` / `hippo[agy]`. A word the shell computes (`-m "$MODEL"`) is unknown, never
+  guessed; so is what a resume takes from its lane's record, and a spelling `exec_label` does
+  not read (`--model=…`). An inline here-document ends the reading: what stood before it
+  counts. An `--executor` that is computed or unknown: `hippo[lane]`.
+- *A batch entry* (`--batch … --entry <id>`): the command names no model, so the Workflow
+  script names the label — the entry's model and effort as the manifest resolves them, else
+  the plan's suggestion `--entry` will route it by, else the executor alone — and the hook
+  keeps a `hippo[…]` it was handed. Without one (a hand-written `agent()` call): `hippo[entry]`;
+  the manifest is not read from the mod. A script is as old as its dry run: a manifest edited
+  since shows the earlier routing until the next dry run rewrites it.
+- *A whole batch* (`--batch` alone, one row): `hippo[batch]`. A `--watch`: `hippo[watch]`.
+- A prompt that will be refused is spawned as it came.
+
+No model answers to such a name, so a step handed to the agent's model must name a real one:
+with the label left in place the request fails with a model-not-found error and the relay
+dies (measured). Every step the mod passes on for an agent whose model begins `hippo[` goes
+out with `model: 'haiku'` — the `model:` of `agents/lane.md`, one constant — and that covers
+every later step of an agent already handed over and an agent this copy of the module holds
+nothing of (handed over before a reload): the label on the request is itself the sign that
+the agent is a relay, so no state is needed to know it. The header of a relay's agent view is
+drawn by the `Welcome` hook as `hippo(<model>:<effort>)` and the working folder — the engine's
+own would add the fallback's effort ("with low effort"), which is no part of the lane; the
+text the hook receives has already lost its parentheses, so they are rebuilt from the
+brackets. Measured live on 2.1.337 with a sleep-only stand-in for codex: a 24-entry Workflow
+face listed 14 running and 10 queued relays under one label each (`hippo[gpt-5.5:high]`,
+`hippo[gpt-6-luna:low]`), its record ended at 0 total tokens, and a relay handed over in a
+project with no `.hippo/` finished on `claude-haiku-5-5` through a reload of the module, with
+no model-not-found error. One place still adds the fallback's effort: the background-task
+detail reads `hippo[gpt-5.5:high] (low)` — `agents/lane.md`'s `effort: low`, which no hook
+here reaches.
+
 **A reload must not hand a running relay to the model.** Incident (2026-12-04, steno, Claude
 Code 2.1.335): relays launched on 1.20.1 were reloaded onto 1.21.0 one minute in, and twice a
 relay ended with the prompt refusal — "The hippo:lane prompt must be the command alone … The
@@ -2056,7 +2127,8 @@ skill gives main two ways to run a batch.
   and names it on stderr with the call that runs it — `Workflow({scriptPath: "<abs path>"})` —
   and the harvest command after it. The script launches each entry as `agent("hippo dispatch
   --batch <abs manifest, shell-quoted> --entry <id>", {agentType: 'hippo:lane', label: <scope,
-  ≤48 chars>, phase: <kind>})` through a promise pool holding at most the manifest's
+  ≤48 chars>, phase: <kind>, model: <the lane's label, `hippo[<model>:<effort>]` — above, "What
+  a relay is shown as">})` through a promise pool holding at most the manifest's
   `concurrency`, and returns `{entry id: the relay's reply}`. It keeps the rules a Workflow
   script must: `meta` first and a pure literal — it is JSON, so a test parses it back — with
   one phase per distinct kind in entry order; plain JavaScript; no clock, no randomness, no

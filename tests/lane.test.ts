@@ -1,6 +1,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 
-import { doneText, isDispatchCommand, lostText, parseItem } from '../hooks/lane'
+import { FALLBACK_MODEL, doneText, headerLabel, isDispatchCommand, laneLabel, lostText, parseItem, relayLabel, shellWords } from '../hooks/lane'
+import LABELS from './relay_labels'
 
 const RELAY = 'relay-1'
 const HEX = 'd' + 'a'.repeat(32)
@@ -51,26 +52,31 @@ function sessionState(on: any) {
 }
 const FOLLOWING = { command: COMMAND, description: 'parser fix', phase: 'follow', out: OUTPUT, id: `dispatch:${HEX}` }
 
-async function readStep($: any, index: number, agentId = RELAY) {
+async function readStep($: any, index: number, agentId = RELAY, model = 'claude-sonnet') {
   const chunks: Chunk[] = []
-  const stream = $.turn.step({ turnId: 'turn-1', index, model: 'claude-sonnet', messageCount: 1, agentId })
+  const stream = $.turn.step({ turnId: 'turn-1', index, model, messageCount: 1, agentId })
   let r = await stream.next()
   for (; r.done !== true; r = await stream.next()) chunks.push(r.value)
   return { chunks, result: r.value }
 }
 
-// Claude Code, as far as one relay needs it: the model (counted — it must never be asked), the
+// Claude Code, as far as one relay needs it: the model (counted — it must never be asked; `models`
+// is what each request named, `spawned` the model each spawn asked for), the
 // Bash tool (answering with the next text of `bash`), and the lane's files.
 // `world`: more of the record (`rec`), the agents `$.agent.list()` names, a `tail` that fails.
 function host(on: any, bash: string[], served: { lines: number; read?: number }, record = RECORD,
   world: { rec?: Record<string, unknown>; listed?: string[]; noTail?: boolean } = {}) {
-  const asked = Object.assign(sessionState(on), { model: 0, bash: 0 })
+  const asked = Object.assign(sessionState(on), { model: 0, bash: 0, models: [] as string[], spawned: [] as (string | undefined)[] })
   on('agent.list', () => ({ value: (world.listed ?? []).map((id) => ({ id })) }))
   on('session.start', () => ({ cwd: '/work' }))
   on('tool.register', () => ({ value: { tool: 'mcp__hippo__codex' } }))
-  on('agent.spawn', () => ({ model: 'claude-sonnet', agentId: RELAY }))
-  on('turn.step', async function* ($: unknown, e: { turnId: string; index: number }) {
+  on('agent.spawn', ($: unknown, e: { model?: string }) => {
+    asked.spawned.push(e.model)
+    return { model: e.model ?? 'claude-haiku', agentId: RELAY }
+  })
+  on('turn.step', async function* ($: unknown, e: { turnId: string; index: number; model: string }) {
     asked.model++
+    asked.models.push(e.model)
     yield { kind: 'text', index: 0, text: 'model' }
     return { turnId: e.turnId, index: e.index, answer: 'model', toolUses: [], stopReason: 'end_turn', usage: null }
   })
@@ -117,6 +123,107 @@ test('the item grammar the mod reads is the wrapper’s, line by line', () => {
   expect(doneText({ k: 'done', n: 1, rc: 0, ms: 3, out: '', lines: 1 })).toBe('(No output)')
   expect(isDispatchCommand('  hippo dispatch --batch m.yaml')).toBe(true)
   expect(isDispatchCommand('Please run hippo dispatch --batch m.yaml')).toBe(false)
+})
+
+test('a relay is labelled by its lane: what the command says, and nothing it does not', () => {
+  expect(relayLabel('codex', 'gpt-6-sol', 'high')).toBe('hippo[gpt-6-sol:high]')
+  expect(relayLabel('codex', 'gpt-6-sol')).toBe('hippo[gpt-6-sol]')
+  expect(relayLabel('agy', '', 'high')).toBe('hippo[agy]')
+  // The cases the wrapper's side is held to as well (tests/test_batch_faces.py).
+  expect(LABELS.length).toBeGreaterThan(8)
+  for (const { command, label } of LABELS) expect([command, laneLabel(command)]).toEqual([command, label])
+
+  // What a shell computes is there and unread: a brief never splits into flags, a computed
+  // model or effort is left out, and words stop at text that follows no rule here.
+  expect(shellWords(`a 'b c' "d \\"e\\" $f" g\\ h "$(cat "x y" 'z)' $(echo ")"))" i'j'"k" \`l m\` \${n:-o p}`))
+    .toEqual(['a', 'b c', null, 'g h', null, 'ijk', null, null])
+  expect(shellWords(`-m x "$(cat <<'EOF'\n-m y\nEOF\n)" -m z`)).toEqual(['-m', 'x'])
+  expect(shellWords(`-m x "open -m y`)).toEqual(['-m', 'x'])
+  const lane = 'hippo dispatch --kind impl --scope s'
+  expect(laneLabel(`${lane} -m gpt-6-sol -c model_reasoning_effort=high -C "$PWD/wt" "$(cat .hippo/briefs/a.md "b -m gpt-9.md")"`)).toBe('hippo[gpt-6-sol:high]')
+  expect(laneLabel(`${lane} -m gpt-6-sol -c model_reasoning_effort=high "$(cat <<'EOF'\nUse -m gpt-9 (never).\nEOF\n)"`)).toBe('hippo[gpt-6-sol:high]')
+  expect(laneLabel(`${lane} -m "$MODEL" -c model_reasoning_effort=high go`)).toBe('hippo[codex]')
+  expect(laneLabel(`${lane} -m gpt-6-sol -c model_reasoning_effort=$EFFORT go`)).toBe('hippo[gpt-6-sol]')
+  expect(laneLabel(`${lane} -m gpt-6-sol -c model_reasoning_effort=high -c "$MORE" go`)).toBe('hippo[gpt-6-sol]')
+  expect(laneLabel(`${lane} --executor agy --model "$(pick)" --effort high -p go`)).toBe('hippo[agy]')
+  expect(laneLabel(`${lane} --executor "$EX" -m gpt-6-sol go`)).toBe('hippo[lane]')
+  expect(laneLabel(`${lane} --executor claude -m gpt-6-sol go`)).toBe('hippo[lane]')
+  // A resume takes what it omits from its lane's record, which the command does not hold.
+  expect(laneLabel('hippo dispatch -- resume 0199-abcd "go on"')).toBe('hippo[codex]')
+
+  // A batch command names no model: the whole batch is one row; an entry keeps the label its
+  // Workflow script gave it.
+  expect(laneLabel('hippo dispatch --batch m.yaml')).toBe('hippo[batch]')
+  expect(laneLabel("hippo dispatch --batch '/w/m 1.yaml' --entry e1", 'hippo[gpt-6-luna:low]')).toBe('hippo[gpt-6-luna:low]')
+  expect(laneLabel('hippo dispatch --batch m.yaml --entry e1')).toBe('hippo[entry]')
+  expect(laneLabel('hippo dispatch --batch m.yaml --entry e1', 'haiku')).toBe('hippo[entry]')
+  expect(laneLabel(`hippo dispatch --watch ${HEX} --for 60`)).toBe('hippo[watch]')
+  expect(laneLabel(`${lane} -- -m gpt-6-sol --batch 'is the brief'`)).toBe('hippo[gpt-6-sol]')
+
+  expect(headerLabel('hippo[gpt-6-sol:high] with low effort')).toBe('hippo(gpt-6-sol:high)')
+  expect(headerLabel('hippo[batch]')).toBe('hippo(batch)')
+})
+
+test('a relay is spawned under its lane’s label; a prompt to be refused, and any other agent, as it came', async ($, on) => {
+  const asked = host(on, [], { lines: 0 })
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+  const spawn = (prompt: string, more: Record<string, unknown> = {}) =>
+    $.agent.spawn({ prompt, description: 'd', subagentType: 'hippo:lane', ...more } as never)
+  expect((await spawn(`${COMMAND.replace('-m gpt-6-luna', '-m gpt-6-luna -c model_reasoning_effort=high')}`)).model).toBe('hippo[gpt-6-luna:high]')
+  await spawn(COMMAND, { model: 'sonnet' })
+  await spawn('hippo dispatch --batch /w/m.yaml --entry e1', { model: 'hippo[gpt-6-sol:low]' })
+  await spawn('hippo dispatch --batch /w/m.yaml')
+  await spawn('Please launch the parser lane.')
+  await spawn(`cd /work && ${COMMAND}`, { model: 'hippo[gpt-6-sol:low]' })
+  await $.agent.spawn({ prompt: COMMAND, description: 'd', subagentType: 'general-purpose' } as never)
+  expect(asked.spawned).toEqual(['hippo[gpt-6-luna:high]', 'hippo[gpt-6-luna]', 'hippo[gpt-6-sol:low]', 'hippo[batch]',
+    undefined, 'hippo[gpt-6-sol:low]', undefined])
+})
+
+test('every step handed to the model goes out on lane.md’s model, from whichever copy hands it', async ($, on) => {
+  const LABEL = 'hippo[gpt-6-luna]'
+  const asked = host(on, [
+    `Command running in background. Output is being written to: ${OUTPUT}. You will be notified.`,
+    `dispatch:${HEX}`,
+  ], { lines: 0 }, '')
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+  expect((await $.agent.spawn({ prompt: COMMAND, subagentType: 'hippo:lane' } as never)).model).toBe(LABEL)
+  await runBash($, await readStep($, 0, RELAY, LABEL))
+  await runBash($, await readStep($, 1, RELAY, LABEL))
+  // No lane record: handed over at this step — and every step after it is the model's too.
+  for (const index of [2, 3, 4]) expect((await readStep($, index, RELAY, LABEL)).result.answer).toBe('model')
+  // A relay a copy before a reload handed over: this copy holds nothing of it but its label.
+  for (const index of [7, 8]) await readStep($, index, 'handed-over-before-a-reload', LABEL)
+  expect(asked.models).toEqual([FALLBACK_MODEL, FALLBACK_MODEL, FALLBACK_MODEL, FALLBACK_MODEL, FALLBACK_MODEL])
+  // Any other agent's request goes on as it came.
+  await readStep($, 0, 'some-other-agent', 'claude-sonnet')
+  expect(asked.models.at(-1)).toBe('claude-sonnet')
+  expect(FALLBACK_MODEL).toBe('haiku') // agents/lane.md's `model:`
+})
+
+test('the header of a relay’s transcript names the lane, and no Claude model', async ($, on) => {
+  const header = (model: string) => ({
+    plugin: 'hippo',
+    component: 'Welcome',
+    surface: 'terminal',
+    viewport: { columns: 120, rows: 40 },
+    props: { version: '2.1.337', model, plan: 'Claude Max', cwd: '/work', agent: null, isLive: true },
+  }) as const
+  // What the engine would draw: reached only where the mod passes a header on.
+  let passed = 0
+  on('ui.render', { component: 'Welcome' }, ($, e, next) => {
+    passed++
+    return next(e)
+  })
+  let ui = await $.ui.mount(header('hippo[gpt-6-sol:high] with low effort') as never)
+  expect(await ui.find({ type: 'Text', text: 'hippo(gpt-6-sol:high)' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: '/work' })).toBeDefined()
+  await ui.unmount()
+  expect(passed).toBe(0)
+  // Main's header, and every agent's that is no relay, is the engine's.
+  ui = await $.ui.mount(header('Sonnet 5.5 with high effort') as never)
+  await ui.unmount()
+  expect(passed).toBeGreaterThan(0)
 })
 
 test('a hippo:lane relay asks no model: launch, id, codex rows, final lines', async ($, on) => {
