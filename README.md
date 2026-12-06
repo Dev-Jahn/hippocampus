@@ -54,7 +54,9 @@ The plugin, its slash commands, and the CLI are all named `hippo`.
   lane's final lines when it ends. A small mod (`hooks/lane_row.ts`) draws that
   row as `codex · <scope> · <elapsed> · <cmds> cmds · <last command or message>`; other
   agents' rows are left as Claude Code draws them, and a Claude Code build without mods'
-  `AgentRow` (before 2.1.323–2.1.327) shows its default row.
+  `AgentRow` (before 2.1.323–2.1.327) shows its default row. Where Claude Code names an
+  agent's model, the relay reads `hippo[<model>:<effort>]` — the lane's own model; no Claude
+  model runs for it.
 - **skills** (`skills/*`) — `hippo` (the whole CLI grammar, one screen),
   `checkup` (project diagnosis, recommend-first), `dispatch` (delegation
   lanes with evidence-proportional verification).
