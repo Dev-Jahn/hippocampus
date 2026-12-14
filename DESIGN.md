@@ -311,7 +311,7 @@ optional `src` (`scribe|cli|wrapper|executor`).
   by hand), not how it was launched: a codex run started in the background is still `codex`,
   and splitting it by launch mechanism scatters the sample the priors depend on. Work with no
   agent — a command main simply ran — is not a delegation and gets no dispatch event. `effort` is
-  `low|medium|high|xhigh|max|ultra|inherit`; `inherit` is for an executor that takes its setting from
+  `low|medium|high|xhigh|max|ultra|persistent|inherit`; `inherit` is for an executor that takes its setting from
   the session that spawned it. **Neither vocabulary is validated on main's writes** — see §3.5.6b
   for why, and for where they are.
 - `dispatch.kind: unclassified` has one writer, the scribe's code: a native run that ended with
@@ -1087,7 +1087,7 @@ only name what is shown; neither refuses a spawn or a step.
 6b. **Seven extra rules, on the clerk's output only.** A scribe `usage` is rejected — the
    wrapper observed the cost and was there when the lane ran. A scribe `dispatch` is rejected when its
    executor is `codex` or `agy` (the wrapper's own launches), or when either closed slot of `exec` is outside its vocabulary
-   (`agy|codex|claude|fork|subagent|workflow` / `low|medium|high|xhigh|max|ultra|inherit`), or
+   (`agy|codex|claude|fork|subagent|workflow` / `low|medium|high|xhigh|max|ultra|persistent|inherit`), or
    when it pairs `claude` with a `gpt-*` model — a pair that cannot exist (1.18.0). Measured
    (steno, 1.17.1): 17 `claude/gpt-6.1-sol/high` rows under coined ids, each the clerk's reading
    of a `hippo:lane` relay. 3c skips a relay (NATIVE_SKIP) and the restatement rule below covers

@@ -114,7 +114,7 @@ EXEC_PLACEHOLDERS = {"executor", "vehicle", "model", "effort"}
 # to infer one. Measured on a consuming project — the wrapper, which reads its own argv, produced
 # 0 malformed exec in 110 dispatches; the scribe, reading a transcript, produced 12 in 45.
 EXECUTORS = {"codex", "agy", "claude", "fork", "subagent", "workflow"}
-EFFORTS = {"low", "medium", "high", "xhigh", "max", "ultra", "inherit"}
+EFFORTS = {"low", "medium", "high", "xhigh", "max", "ultra", "persistent", "inherit"}
 ENUMS = {
     # dropped: closed with no verdict on the work — a later delegation replaced it, or it is too
     # old for anyone to judge. Measured (steno, 1.17.1): 36 of 38 `lost` outcomes were cleanups
